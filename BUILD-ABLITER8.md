@@ -1,7 +1,7 @@
 # abliter8-ai Build & Overlay Notes — NemoChonk GSQ-RCO (`v0.49.0`)
 
 Branch: `abliter8/gsq-rco-v049` (based on upstream tag `v0.49.0`).
-Companion repo & weights: [abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO) · [Hugging Face](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO).
+Companion repo & weights: [abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO) · [HF Crucible Overlays](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc) · [HF Collection](https://huggingface.co/collections/abliter8-ai/abliter8-ai-nanochonk-95b-a7b-gsq-rco).
 
 ## What This Branch Adds (13 modified files, +520 / -154; 7 new engine headers)
 
@@ -13,14 +13,16 @@ Companion repo & weights: [abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ
 
 ## Verified Results (AMD Strix Halo `gfx1151`)
 
-- **`C4` + `r3b` — `orig_prose` (`n=256`, `C=1`, `T=0`, `spec=5`, 3-run mean):** **`106.79` tok/s** lookup off / **`108.67` tok/s** `--lookup 7` (`1.781 GB/token`, `3.036 tok/pass`) vs stock control `99.41 / 102.71`.
+- **Quality tier (`C4`) + calibrated Depth-5 drafter (`c4-mtp-d5-s125`, `1.25×` `mtp_norm.weight`):**
+  - **59-prompt panel (`spec=5` + lookup):** **`100.07` tok/s** (**`2.831` tok/pass**, `28.29` ms/pass, **`1.898` GB/token**, `472/472` zero disagreements) — beats `r3b` (`99.99` tok/s) at every depth (`0, 3, 4, 5, 5+lookup`).
+  - **`orig_prose` (`n=256`, `C=1`, `T=0`, `spec=5`, 3-run mean):** `106.00` tok/s lookup off / **`108.74` tok/s** `--lookup 7` (`3.110 tok/pass`, `1.781 GB/token`) vs `r3b` `106.80 / 108.69` and stock control `99.41 / 102.71`.
 - **`C4` + `r3b` — Cold 8K / 512-output `C=1..8` (`120/120` complete, `0` errors / evictions):** `C=1 77.28`, `C=2 104.31` all-decode (`65.66` full window / `42.17` stream), `C=4 135.60` all-decode (`62.88` / `23.90`), `C=8` **`162.02` all-decode** (`61.60` / `13.11`).
 - **Wave 4 static per-expert hot-dispatch (`engine/model/nemochonk/kernels/decode.h`):**
   - Removes mixed-format dispatch overhead inside the inner expert loop so native MXFP4 routes pay zero penalty.
   - **59-prompt panel (`W4` + `r3b`):** **`85.17 → 96.69` tok/s (`+13.54%`)**, `32.54 → 28.66` ms/pass (`−3.88` ms, `95.8%` of gap recovered), faster on `59/59` prompts, token-ID SHA-identical (`15,104/15,104`).
   - **`W4-opt` + `r3b` — Cold 8K / 512-output `C=1..8` (`96/96` complete, `0` errors / loops / evictions):** `C=1 76.97`, `C=2 102.15` all-decode (`62.60` full window / `41.40` stream), `C=4 132.19` all-decode (`59.67` / `22.83`), `C=8` **`156.92` all-decode** (`58.19` / `12.48`).
-- **Calibrated `W4` Depth-5 drafter (`w4-d5-c4d5`, `1.35×` `mtp_norm.weight`):**
-  - **59-prompt panel (`W4-opt`):** **`97.52` tok/s** (`+0.85%` vs `r3b` `96.69`, `+14.5%` vs unoptimised `85.17`), **`2.859` tok/pass**, `29.32` ms/pass, `59/59` exact parity.
+- **Speed tier (`W4-opt`) + calibrated Depth-5 drafter (`w4-mtp-d5-s135`, `1.35×` `mtp_norm.weight`):**
+  - **59-prompt panel:** **`97.52` tok/s** (`+0.85%` vs `r3b` `96.69`, `+14.5%` vs unoptimised `85.17`), **`2.859` tok/pass**, `29.32` ms/pass, `59/59` exact parity.
 
 ## Included Upstream Fix
 
@@ -32,5 +34,3 @@ Companion repo & weights: [abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_ARCH=gfx1151 -DCMAKE_POSITION_INDEPENDENT_CODE=ON
 cmake --build build --target ip575_panel crucible_nemochonk_rollout
 ```
-
-*Calibrated `C4` Depth-5 59-prompt numbers will be added once the live GPU run completes.*
