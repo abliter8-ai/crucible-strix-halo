@@ -1,6 +1,23 @@
-# Crucible
+# Crucible (abliter8-ai fork)
 
-> **abliter8-ai fork (`abliter8/gsq-rco-v049`):** Adds NemoChonk GSQ-RCO overlay loading, hot-128 low-bit expert kernels, generic MTP draft overlay loading, and rollout capture harnesses (`108.7 tok/s` `orig_prose` pre-Depth-5, `162.0 tok/s` `C=8` all-decode). See **[BUILD-ABLITER8.md](BUILD-ABLITER8.md)** and the companion repo **[abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)**.
+> **abliter8-ai Mistral-NanoChonk-95B-A7B GSQ-RCO Fork (`abliter8/gsq-rco-v049`)**
+>
+> Adds NemoChonk GSQ-RCO overlay loading, hot-128 low-bit expert kernels, a generic BF16 MTP draft overlay loader, and rollout capture harnesses on top of upstream Crucible.
+>
+> - **Crucible Weights & Depth-5 Drafters (HF):** [abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc)
+> - **Full Release Collection (HF):** [abliter8-ai-nanochonk-95b-a7b-gsq-rco](https://huggingface.co/collections/abliter8-ai/abliter8-ai-nanochonk-95b-a7b-gsq-rco)
+> - **Companion Hub & Benchmarks (GitHub):** [abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)
+> - **Build & Run Guide:** [BUILD-ABLITER8.md](BUILD-ABLITER8.md)
+> - **Upstream Repo & Clean Draft-Loader PR:** [jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo) · [PR #177](https://github.com/jaedync/crucible-strix-halo/pull/177) (standalone Apache-2.0 loader)
+>
+> | Pack | Status | 59-prompt panel (tok/s) | Tokens / pass | Prose `n=256` (tok/s) | Cold 8K `C=8` (agg / stream) |
+> |---|---|---:|---:|---:|---:|
+> | **C4 GSQ-RCO + calibrated Depth-5 MTP** | **Recommended** | **100.07** (`472/472` zero disagreements, `1.898 GB/tok`) | **2.831** | **106.00** (**108.74** `--lookup 7`) | **162.02** all-decode (`61.60` win / `13.11` stream) |
+> | **Wave 4 3-bit/2-bit Hybrid + calibrated Depth-5 MTP** | Experimental (research) | **97.52** (`59/59` exact parity) | **2.859** | 78.78 | **156.92** all-decode (`58.19` win / `12.48` stream) |
+>
+> *The table and instructions below are from upstream `jaedync/crucible-strix-halo`.*
+
+---
 
 A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving OpenAI and Anthropic APIs with exact speculative decoding.
 
