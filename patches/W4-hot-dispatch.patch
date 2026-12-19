@@ -1,0 +1,117 @@
+--- a/engine/model/nemochonk/kernels/decode.h
++++ b/engine/model/nemochonk/kernels/decode.h
+@@ -37,6 +37,40 @@
+   return __builtin_bit_cast(NemoHalf8,v);
+ }
+ 
++// One in-bounds load per lane. Q3 octets start at bytes 0,3,6,9 of a
++// 12-byte group. Back up the fourth load by one byte to stay in the group.
++template<int K,int Cache>
++__device__ __forceinline__ unsigned HotCodes(
++    __amdgpu_buffer_rsrc_t w,unsigned bits,unsigned row,unsigned col) {
++  if (bits==2) {
++    const unsigned at=lowbit::Tile(2,row,col,K)/16*4;
++    return __builtin_amdgcn_raw_buffer_load_b32(w,at,0,Cache) >> (2*(col&8));
++  }
++  const unsigned back=(col&31)==24;
++  const unsigned at=lowbit::Tile(3,row,col,K)/8*3-back;
++  return __builtin_amdgcn_raw_buffer_load_b32(w,at,0,Cache) >> (8*back);
++}
++
++// Place two signed codes in each selector byte. All eight integer values
++// have an exact half representation with a zero low byte.
++__device__ __forceinline__ NemoHalf8 UnpackHot(unsigned word,unsigned bits) {
++  unsigned pairs;
++  if (bits==2) {
++    const unsigned t=(word&255u)|((word<<8)&0x00ff0000u);
++    pairs=(t&0x000f000fu)|((t<<4)&0x0f000f00u);
++  } else {
++    const unsigned t=(word&4095u)|((word<<4)&0x0fff0000u);
++    pairs=(t&0x003f003fu)|((t<<2)&0x3f003f00u);
++  }
++  const unsigned table=bits==2 ? 0xbcc03c00u : 0x42403c00u;
++  const unsigned mask=bits==2 ? 0x03030303u : 0x07070707u;
++  const unsigned lo=__builtin_amdgcn_perm(0xbcc0c2c4u,table,pairs&mask);
++  const unsigned hi=__builtin_amdgcn_perm(0xbcc0c2c4u,table,(pairs>>bits)&mask);
++  const U32x4 v{__builtin_amdgcn_perm(hi,lo,0x040c000cu), __builtin_amdgcn_perm(hi,lo,0x050c010cu),
++                __builtin_amdgcn_perm(hi,lo,0x060c020cu), __builtin_amdgcn_perm(hi,lo,0x070c030cu)};
++  return __builtin_bit_cast(NemoHalf8,v);
++}
++
+ __device__ __forceinline__ float Sum(float v) {
+ #pragma unroll
+   for (int d=16; d; d/=2) v += __shfl_down(v,d,32);
+@@ -140,13 +174,15 @@
+ // Four adjacent lanes consume one 32-value block. Scale only once after
+ // the eight products. This keeps tiny scales out of half arithmetic.
+ // As for the BF16 projections, use finite model activations (|x| < 2^122).
+-template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false, int Cols=1, bool Packed=false,bool Mixed=true>
+-__device__ __forceinline__ void ExpertRows(
++template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false, int Cols=1, bool Packed=false, int Format=0>
++__device__ __forceinline__ void ExpertRowsImpl(
+     ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate, int valid=Count) {
++  static_assert(Format==0 || Format==2 || Format==3);
++  constexpr bool Hot=Format!=0;
+   const int lane = threadIdx.x & 31;
+   const int index = (K==768 ? 0 : 2*kExperts) + id;
+-  const HotPlane plane(Mixed ? table[index] : nullptr);
+-  const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(Mixed ? plane.src : table[index]),N*K/2);
++  const HotPlane plane(Hot ? table[index] : nullptr);
++  const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(Hot ? plane.src : table[index]),N*K/2);
+   const auto* scales=reinterpret_cast<const uint32_t*>(table[index+kExperts]);
+   // Only wide grouped decode has a partial tile. Distribute those route
+   // IDs across the wave instead of reserving 32 scalar register pairs.
+@@ -162,7 +198,7 @@
+   // One coalesced read per scale row. Wave-local row numbers belong in
+   // voffset: a divergent soffset emits a serialized waterfall loop.
+   unsigned exps[Cols];
+-  if (plane.bits) {
++  if constexpr (Hot) {
+ #pragma unroll
+     for (int c=0;c<Cols;++c) exps[c]=0;
+   } else if constexpr (Packed && K==768 && Cols==2) {
+@@ -189,7 +225,7 @@
+   // keeps the same tree when an expert moves between verify and AR calls.
+   const ChannelStagger phase{K/256, DenseChannelOffset(K/256,threadIdx.x>>5,blockIdx.x)};
+   float sum[Cols][Count]={};
+-  constexpr int unroll=Count==1 ? 4 : 1;
++  constexpr int unroll=Count==1 && (!Hot || K!=768) ? 4 : 1;
+ #pragma clang loop unroll_count(unroll)
+   for (int step=0;step<K/256;++step) {
+     const int j = (Stagger ? phase(step) : step)*256;
+@@ -197,12 +233,11 @@
+     NemoHalf8 a[Cols];
+ #pragma unroll
+     for (int c=0;c<Cols;++c) {
+-      if (plane.bits) {
++      if constexpr (Hot) {
+         const unsigned row=ExpertRow<K,N,Cols>(c), col=j+lane*8;
+-        const unsigned word=plane.Eight<K>(row,col);
++        const unsigned word=HotCodes<K,Cache>(wr,Format,row,col);
+         scale[c]=format::Expand(reinterpret_cast<const uint16_t*>(scales)[(row*K+col)/32]);
+-#pragma unroll
+-        for (int h=0;h<8;++h) a[c][h]=_Float16(plane.Code(word,h));
++        a[c]=UnpackHot(word,Format);
+         continue;
+       }
+       unsigned offset = ExpertRow<K,N,Cols>(c)*(K/2)+lane*4+j/2;
+@@ -269,6 +304,19 @@
+   }
+ }
+ 
++// Every wave in this block uses the same expert. Dispatch before the dot
++// loop so even native routes in a mixed layer keep their original loads.
++template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false, int Cols=1, bool Packed=false,bool Mixed=true>
++__device__ __forceinline__ void ExpertRows(
++    ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate, int valid=Count) {
++  if constexpr (Mixed) {
++    const auto tag=HotPlane(table[(K==768 ? 0 : 2*kExperts)+id]).bits;
++    if (tag==2) return ExpertRowsImpl<Cache,K,N,Stagger,Count,Striped,Cols,Packed,2>(table,id,slots,x,y,activate,valid);
++    if (tag==3) return ExpertRowsImpl<Cache,K,N,Stagger,Count,Striped,Cols,Packed,3>(table,id,slots,x,y,activate,valid);
++  }
++  ExpertRowsImpl<Cache,K,N,Stagger,Count,Striped,Cols,Packed,0>(table,id,slots,x,y,activate,valid);
++}
++
+ // The first slot for each expert computes every matching route in the window.
+ // A wave ballot covers slots 0..31 and a second one covers slots 32..39.
+ // Use route IDs, not the top-k rank: ranks can change between draft rows.
