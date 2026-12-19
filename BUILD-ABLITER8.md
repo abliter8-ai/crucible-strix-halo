@@ -1,6 +1,6 @@
-# abliter8-ai Build & Overlay Notes — NemoChonk GSQ-RCO (`v0.49.0`)
+# abliter8-ai Build & Overlay Notes — NemoChonk GSQ-RCO (`v0.50.0`)
 
-Branch: `abliter8/gsq-rco-v049` (based on upstream tag `v0.49.0`).
+Branch: `abliter8/gsq-rco-v050` (based on upstream tag `v0.50.0`; previous `v0.49.0` branch kept at `abliter8/gsq-rco-v049`).
 Companion repo & weights: [abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO) · [HF Crucible Overlays](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc) · [HF Collection](https://huggingface.co/collections/abliter8-ai/abliter8-ai-nanochonk-95b-a7b-gsq-rco).
 
 ## What This Branch Adds (13 modified files, +520 / -154; 7 new engine headers)
@@ -26,7 +26,7 @@ Companion repo & weights: [abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ
 
 ## Included Upstream Fix
 
-- **Multi-turn NemoChonk KV prefix caching (`rust/crucible-server/src/cli/native_tokenizer.rs`):** Cherry-picked from [jaedync/crucible-strix-halo#173](https://github.com/jaedync/crucible-strix-halo/pull/173) (credit: `@Cheblan`). Fixes `cache_prefix_tokens` (strips trailing empty `[THINK][/THINK]` pair omitted from history) and enables `shared_prefix_tokens` (matches first `[INST]` token id `3`).
+- **Multi-turn NemoChonk KV prefix caching (`rust/crucible-server/src/cli/native_tokenizer.rs`):** Now included directly in upstream `v0.50.0` (originated in [jaedync/crucible-strix-halo#173](https://github.com/jaedync/crucible-strix-halo/pull/173), credit: `@Cheblan`). Fixes `cache_prefix_tokens` (strips trailing empty `[THINK][/THINK]` pair omitted from history) and enables `shared_prefix_tokens` (matches first `[INST]` token id `3`).
 
 ## Build (ROCm `gfx1151`)
 
