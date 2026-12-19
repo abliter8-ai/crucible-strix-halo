@@ -5,6 +5,7 @@
 #include "expert_scales.h"
 #include "../../../gfx1151/cache_hints.h"
 #include "../../../gfx1151/channel_stagger.h"
+#include "hot_device.h"
 
 namespace crucible::nemochonk::kernels {
 // Device pointer planes in Weights::Experts order: W1, S1, W2, S2.
@@ -91,7 +92,9 @@ __device__ __forceinline__ unsigned W2Offset(unsigned i) {
 template<class = void>
 __global__ void StripeW2(uint8_t* const* planes) {
   const int group = blockIdx.z, id = blockIdx.y, strip = blockIdx.x;
-  auto* w = reinterpret_cast<U32x4*>(planes[(group*4+2)*linear::kExperts+id])+strip*2048;
+  auto* values=planes[(group*4+2)*linear::kExperts+id];
+  if (HotPlane(values).bits) return;
+  auto* w = reinterpret_cast<U32x4*>(values)+strip*2048;
   // Only the lower index of each pair writes the two strips. The diagonal
   // already has its final layout.
   for (unsigned i=threadIdx.x; i<2048; i+=blockDim.x) {
@@ -137,12 +140,13 @@ __device__ __forceinline__ int ExpertRow(int c) {
 // Four adjacent lanes consume one 32-value block. Scale only once after
 // the eight products. This keeps tiny scales out of half arithmetic.
 // As for the BF16 projections, use finite model activations (|x| < 2^122).
-template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false, int Cols=1, bool Packed=false>
+template<int Cache, int K, int N, bool Stagger, int Count, bool Striped=false, int Cols=1, bool Packed=false,bool Mixed=true>
 __device__ __forceinline__ void ExpertRows(
     ExpertTable table, int id, const int* slots, const float* x, float* y, bool activate, int valid=Count) {
   const int lane = threadIdx.x & 31;
   const int index = (K==768 ? 0 : 2*kExperts) + id;
-  const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(table[index]),N*K/2);
+  const HotPlane plane(Mixed ? table[index] : nullptr);
+  const auto wr = StreamRsrc(reinterpret_cast<const uint32_t*>(Mixed ? plane.src : table[index]),N*K/2);
   const auto* scales=reinterpret_cast<const uint32_t*>(table[index+kExperts]);
   // Only wide grouped decode has a partial tile. Distribute those route
   // IDs across the wave instead of reserving 32 scalar register pairs.
@@ -158,7 +162,10 @@ __device__ __forceinline__ void ExpertRows(
   // One coalesced read per scale row. Wave-local row numbers belong in
   // voffset: a divergent soffset emits a serialized waterfall loop.
   unsigned exps[Cols];
-  if constexpr (Packed && K==768 && Cols==2) {
+  if (plane.bits) {
+#pragma unroll
+    for (int c=0;c<Cols;++c) exps[c]=0;
+  } else if constexpr (Packed && K==768 && Cols==2) {
     // One aligned vector covers both adjacent rows. Lanes 0..2 read the
     // first twelve scales. Lanes 3..5 read the next twelve.
     U32x4 pair;
@@ -190,6 +197,14 @@ __device__ __forceinline__ void ExpertRows(
     NemoHalf8 a[Cols];
 #pragma unroll
     for (int c=0;c<Cols;++c) {
+      if (plane.bits) {
+        const unsigned row=ExpertRow<K,N,Cols>(c), col=j+lane*8;
+        const unsigned word=plane.Eight<K>(row,col);
+        scale[c]=format::Expand(reinterpret_cast<const uint16_t*>(scales)[(row*K+col)/32]);
+#pragma unroll
+        for (int h=0;h<8;++h) a[c][h]=_Float16(plane.Code(word,h));
+        continue;
+      }
       unsigned offset = ExpertRow<K,N,Cols>(c)*(K/2)+lane*4+j/2;
       if constexpr (Striped) offset=W2Offset(offset);
       const unsigned p = __builtin_amdgcn_raw_buffer_load_b32(wr,offset,0,Cache);
@@ -257,7 +272,7 @@ __device__ __forceinline__ void ExpertRows(
 // The first slot for each expert computes every matching route in the window.
 // A wave ballot covers slots 0..31 and a second one covers slots 32..39.
 // Use route IDs, not the top-k rank: ranks can change between draft rows.
-template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1, bool Packed=false>
+template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1, bool Packed=false,bool Mixed=true>
 __device__ __forceinline__ void ExpertBody(
     ExpertTable table, const int* ids, const float* x, float* y, bool activate, int count) {
   const int slot=blockIdx.y, lane=threadIdx.x&31;
@@ -281,13 +296,13 @@ __device__ __forceinline__ void ExpertBody(
         if (r<n) selected[r]=__builtin_ctzll(mask);
         mask&=mask-1;
       }
-      if (n==2) ExpertRows<Cache,K,N,Stagger,2,Striped,Cols,Packed>(table,id,selected,x,y,activate);
-      else if (n==3) ExpertRows<Cache,K,N,Stagger,3,Striped,Cols,Packed>(table,id,selected,x,y,activate);
-      else ExpertRows<Cache,K,N,Stagger,4,Striped,Cols,Packed>(table,id,selected,x,y,activate);
+      if (n==2) ExpertRows<Cache,K,N,Stagger,2,Striped,Cols,Packed,Mixed>(table,id,selected,x,y,activate);
+      else if (n==3) ExpertRows<Cache,K,N,Stagger,3,Striped,Cols,Packed,Mixed>(table,id,selected,x,y,activate);
+      else ExpertRows<Cache,K,N,Stagger,4,Striped,Cols,Packed,Mixed>(table,id,selected,x,y,activate);
       return;
     }
   }
-  ExpertRows<Cache,K,N,Stagger,1,Striped,Cols,Packed>(table,id,&slot,x,y,activate);
+  ExpertRows<Cache,K,N,Stagger,1,Striped,Cols,Packed,Mixed>(table,id,&slot,x,y,activate);
 }
 
 template<int Cache, int K, int N, bool Stagger=true, bool Merge=false, bool Striped=false, int Cols=1, bool Packed=false>

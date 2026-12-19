@@ -172,11 +172,17 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   Float8 acc[groups][outputs]={};
   U32x4 raw,input[aLoads];
   uint32_t code;
+  const HotPlane plane(weight);
+  U32x4 hot[4];
   // Prefetch the code word with the weights and inputs. Wait until the
   // next iteration to test its escape tag, after WMMA on the current strip.
   auto read=[&](int j) {
-    __builtin_memcpy(&raw,weight+W2Offset((base+j)/2),sizeof(raw));
-    code=Packed ? codes[(base+j)/512] : scale[(base+j)/32];
+    if (plane.bits) {
+      plane.ReadGroup<4096>(base+j,scale,hot);
+    } else {
+      __builtin_memcpy(&raw,weight+W2Offset((base+j)/2),sizeof(raw));
+      code=Packed ? codes[(base+j)/512] : scale[(base+j)/32];
+    }
 #pragma unroll
     for (int l=0;l<aLoads;++l) {
       const int r=16*l+t/8;
@@ -188,15 +194,19 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   read(0);
 #pragma unroll 1
   for (int j=0;j<4096;j+=64) {
-    const format::BfTable lut(Packed ? expert_scales::FromWord<true>(codes,code,(base+j)/32) : code);
+    const format::BfTable lut(plane.bits ? 0 : Packed ? expert_scales::FromWord<true>(codes,code,(base+j)/32) : code);
     if (j) PackedSync();
 #pragma unroll
     for (int l=0;l<aLoads;++l) stage.a[t%8][(16*l+t/8)^(t%8)]=input[l];
 #pragma unroll
     for (int p=0;p<4;++p) {
-      unsigned v[4];
-      lut.Unpack(raw[p],v);
-      stage.b[(t&1)*4+p][(t/2)^((t&1)*4)]=__builtin_bit_cast(U32x4,v);
+      auto& dst=stage.b[(t&1)*4+p][(t/2)^((t&1)*4)];
+      if (plane.bits) dst=hot[p];
+      else {
+        unsigned v[4];
+        lut.Unpack(raw[p],v);
+        dst=__builtin_bit_cast(U32x4,v);
+      }
     }
     if (j+64<4096) read(j+64);
     PackedSync();

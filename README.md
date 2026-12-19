@@ -1,5 +1,7 @@
 # Crucible
 
+> **abliter8-ai fork (`abliter8/gsq-rco-v049`):** Adds NemoChonk GSQ-RCO overlay loading, hot-128 low-bit expert kernels, generic MTP draft overlay loading, and rollout capture harnesses (`108.7 tok/s` `orig_prose` pre-Depth-5, `162.0 tok/s` `C=8` all-decode). See **[BUILD-ABLITER8.md](BUILD-ABLITER8.md)** and the companion repo **[abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)**.
+
 A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving OpenAI and Anthropic APIs with exact speculative decoding.
 
 | Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |

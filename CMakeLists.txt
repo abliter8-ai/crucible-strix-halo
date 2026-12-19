@@ -1026,3 +1026,5 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_prefill_v0452_gpu DEPENDS "${TEST_DEEPSEEKV41_PREFILL_V0452_GPU_BIN}")
+include(ip575/panel.cmake)
+include(ip575/rollout.cmake)
