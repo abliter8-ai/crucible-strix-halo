@@ -10,6 +10,7 @@
 #include "gpu_forward.h"
 #include "vision_gpu.h"
 #include "kernels/head_screen.h"
+#include "kernels/act_head.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -257,6 +258,8 @@ class Network final : public Model {
     InitAblationArena();
 #ifdef __HIPCC__
     if (vision) vision_ws_.Init();
+    const auto* basis=std::getenv("IP575_ACT_PCA");
+    Require(!basis || (!exact_ && *basis),"Act-PCA requires the normal Q8/Q6 target");
     if (!exact_) {
       HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation,a_->gpu.dense_activation));
       HIP_OK(hipMemsetAsync(&a_->gpu.output_done,0,sizeof(unsigned),nullptr));
@@ -275,13 +278,31 @@ class Network final : public Model {
         HIP_OK(hipGetLastError());
       }
       Buffer::Fetch(wide_.data(),factors,sizeof(wide_));
+      // v0.49 shares the LLSQ table with the 32K drafter and tail bands.
+      // Even when the target uses PCA the drafter still owns this table.
       screen_.Allocate(kernels::screen::kBytes);
       HIP_OK(kernels::screen::Build(plan_.target_head,plan_.target_tail,Screen()));
+      if (basis) {
+        act_storage_.Allocate(sizeof(kernels::act::Workspace));
+        act_=reinterpret_cast<kernels::act::Workspace*>(act_storage_.Data());
+        const char* size=std::getenv("IP575_SHORTLIST");
+        if (size) {
+          Require(std::string_view(size)=="1536" || std::string_view(size)=="4096","invalid shortlist");
+          shortlist_=std::atoi(size);
+        }
+        kernels::act::Build(plan_.target_head,plan_.target_tail,act_,basis,shortlist_);
+      }
     }
 #else
     scratch_.Allocate(dsa_scratch_bytes(capacity));
 #endif
   }
+#ifdef __HIPCC__
+  ~Network() override {
+    if (act_) std::fprintf(stderr,"IP575 lm_head_2s shortlist_rows=%llu full_rows=%llu audit_rows=%llu\n",
+                           selected_rows_,full_rows_,audit_rows_);
+  }
+#endif
   void Configure(int slots, bool resume) override {
     Require(slots>0 && slots<=kMaxSlots,"invalid slot count");
     // Even a single slot can verify an eight-row prompt match.
@@ -680,6 +701,9 @@ class Network final : public Model {
 #else
     Wide(a_->hidden,plan_.readout,m);
 #endif
+#ifdef IP575_ROLLOUT
+    ::rollout::capture(tokens,pos,a_->hidden);
+#endif
     if (rows) Head(a_->hidden + (m-rows)*kWidth,rows);
     CheckLaunch();
   }
@@ -782,7 +806,7 @@ class Network final : public Model {
         // Neither an overflow nor an ABI read may overwrite the prior for
         // the next draft. Commit, rollback and tail replay can all reuse
         // the ordinary hidden buffer before this call.
-        HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,Screen()->hidden,
+        HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,ScreenHidden(),
                                      a_->x,n,reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
         source=a_->x;
       }
@@ -796,6 +820,22 @@ class Network final : public Model {
   // The first draft has already stored its KV using the real anchor.
   void VerifyTree(int pos,TreeWindow window,const AcceptRows&);
   void SetRace(Race race) override { slot_->race=race; }
+#ifdef IP575_PANEL
+  int Shortlist() const { return shortlist_; }
+  void CaptureRows(float* out,int n) const {
+    Require(n>0 && n<=PassRows(),"invalid capture size");
+    Buffer::Fetch(out,a_->hidden,size_t(n)*kWidth*sizeof(float));
+  }
+  void AuditRows(float* out,int n) {
+    // Teacher-forced rows use full logits. Re-score their existing hidden
+    // states separately, so ABI requests cannot mask missed winners.
+    Require(act_ && !screened_ && !pass_ && n==logit_rows_ && n<=kLookupRows && !host_.empty(),
+            "invalid paired shortlist audit");
+    audit_rows_+=n;
+    HIP_OK(kernels::act::Project(plan_.target_head,plan_.target_tail,act_,a_->hidden,a_->logits,a_->x,n,shortlist_));
+    Buffer::Fetch(out,a_->x,size_t(n)*kVocab*sizeof(float));
+  }
+#endif
   const Packet* Candidates(int row) const override {
     return !exact_ && (pass_ ? selected_[row]==-2 : slot_->race.temperature>0) ? &packets_[row] : nullptr;
   }
@@ -814,7 +854,7 @@ class Network final : public Model {
   }
   void FinishDense(const DenseWeights&,int,size_t);
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
-  template<int Bits=5,bool Draft=false> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
+  template<bool Draft=false> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
   void DecodeDraft(gpu::DraftSource,int,int,float*);
   kernels::g64::Matrix DraftHeadMatrix() const {
     return {Screen()->codes,Screen()->scales,32768,kWidth,false,4};
@@ -833,6 +873,7 @@ class Network final : public Model {
     HIP_OK(kernels::g64::DraftScreenBands(ScreenFullMatrix(),hidden,logits,prior,head.n,rows,true));
   }
   void BatchHead(const float*,int);
+  float* ScreenHidden() const { return act_ ? act_->hidden : Screen()->hidden; }
   kernels::screen::Table* Screen() const {
     return reinterpret_cast<kernels::screen::Table*>(screen_.Data());
   }
@@ -849,12 +890,17 @@ class Network final : public Model {
       screened_=race.screen && race.margin>=-6 && race.margin<=0;
       margin=std::min(margin,race.margin);
     }
+    if (act_) {
+      if (screened_) selected_rows_+=rows;
+      else full_rows_+=rows;
+    }
     if (!screened_) {
       HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,prior,rows,
                                    reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
       return prior;
     }
-    HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
+    if (act_) HIP_OK(kernels::act::Project(plan_.target_head,plan_.target_tail,act_,h,prior,a_->x,rows,shortlist_));
+    else HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
     return a_->x;
   }
   void ProposeBatch(std::span<const DecodeRow>,gpu::Windows&);
@@ -1070,8 +1116,8 @@ class Network final : public Model {
       const bool draft=layer==kDsa;
       gpu::InputGrid grid{a_->gpu.prepared,a_->x,a_->shortcut,{w.q.q8,a_->q},{w.k.q8,a_->k},
                           {w.v.q8,a_->v},{w.ik.q8,a_->ik},{next->gate.q8,a_->routing},{next->down.q8,a_->down}};
-      if (draft) gpu::ProjectInput<4,4>(grid,m);
-      else gpu::ProjectInput<6,5>(grid,m);
+      if (draft) gpu::ProjectInput<false,true>(grid,m);
+      else gpu::ProjectInput<false>(grid,m);
       const int context=pass_ ? pass_->attention[layer].context : pos+m;
       if (context<=kernels::kDsaTopK) {
         gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
@@ -1079,8 +1125,8 @@ class Network final : public Model {
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,
               {{a_->indices,a_->weights,a_->routing,next->bias},a_->down},Draft ? draft_fork_ : fork_);
-          gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
-                                                   {w.out.q8,a_->update},a_->heads,m);
+          gpu::ProjectExperts<false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
+                                                   {w.out.q8,a_->update},a_->heads,m,next->mixed);
         };
         if (draft) attend.template operator()<true>();
         else attend.template operator()<false>();
@@ -1127,8 +1173,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     if (next) {
       const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu};
-      if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
-      return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
+      return gpu::ProjectExperts<false>(grid,{w.out.q8,a_->update},input,m,next->mixed);
     }
 #endif
     Mx(a_->update,input,w.out,m);
@@ -1359,7 +1404,10 @@ class Network final : public Model {
   uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }
   Buffer tiles_;
   std::array<kernels::WideFactors,kPattern.size()> wide_{};
-  Buffer metadata_, packed_logits_, screen_;
+  Buffer metadata_, packed_logits_, screen_, act_storage_;
+  int shortlist_=1536;
+  kernels::act::Workspace* act_=nullptr;
+  unsigned long long selected_rows_=0, full_rows_=0, audit_rows_=0;
   bool screened_=false;
   const gpu::Pass* pass_=nullptr;
   gpu::Pass* DevicePass() const { return reinterpret_cast<gpu::Pass*>(metadata_.Data()); }

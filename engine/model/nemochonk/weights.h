@@ -11,6 +11,9 @@
 #include "kernels/gdp.h"
 #include "kernels/huffman_device.h"
 #include "kernels/g64.h"
+#include "overlay.h"
+#include "hot_loader.h"
+#include "draft_loader.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -154,6 +157,19 @@ struct GroupedMatrix {
   Buffer packed;
   kernels::g64::Matrix view{};
 
+  kernels::g64::Matrix AllocateFormat(int n,int k,int format) {
+    if (format>=4 && format<=8) return Allocate(n,k,format);
+    namespace low=kernels::lowbit;
+    Require(format==low::kQ2 || format==low::kQ3 || format==low::kQ3G16,"invalid imported matrix format");
+    const auto bytes=low::ValueBytes(format,n*k);
+    const auto scales=low::ScaleCount(format,n*k);
+    packed.Allocate(bytes+2*scales);
+    view={packed.Data(),scales ? reinterpret_cast<uint16_t*>(packed.Data()+bytes) : nullptr,
+          n,k,false,low::CodeBits(format)};
+    view.group=low::Group(format);
+    return view;
+  }
+
   kernels::g64::Matrix Allocate(int n, int k, int bits=8) {
     const size_t count=size_t(n)*k, bytes=count*bits/8;
     packed.Allocate(bytes+count/(bits==8 ? 32 : 16));
@@ -207,8 +223,13 @@ class Weights {
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
+    DraftOverlay draft(exact_,schema);
+    LearnedProjections learned(exact_);
     if (exact_) PackProjections(root,schema,index,offsets);
-    else PackG64(root,schema,index,offsets);
+    else PackG64(root,schema,index,offsets,learned,draft);
+    learned.Finish();
+    SelectedExperts hot(exact_,schema);
+    hot.Load(hot_,address_);
 #else
     const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     Require(pages > 0 && page > 0 && uint64_t(pages)*page >= need, "insufficient host memory");
@@ -216,6 +237,7 @@ class Weights {
     Reserve(schema,index);
     Stream(root,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src, size_t size) {
 #ifdef __HIPCC__
+      if (auto* trained=draft.Find(key,offset,size)) src=trained;
       if (CompactScales(key)) {
         Require(offset==0,"partial expert scale matrix");
         const std::span<const uint8_t> raw(src,size);
@@ -240,6 +262,7 @@ class Weights {
     });
     MakeTables();
 #ifdef __HIPCC__
+    draft.Finish();
     kernels::linear::StripeW2<><<<dim3(kLatent/16,kExperts,kMoe+1),256>>>(
         reinterpret_cast<uint8_t* const*>(tables_.Data()));
     HIP_OK(hipGetLastError());
@@ -252,6 +275,7 @@ class Weights {
   const float* Float(const std::string& key) const {
     return reinterpret_cast<const float*>(address_.at(key));
   }
+  bool Mixed(int group) const { return mixed_[group]; }
   const uint8_t* const* Experts(int group) const {
     return reinterpret_cast<const uint8_t* const*>(tables_.Data()) + group*4*kExperts;
   }
@@ -277,7 +301,7 @@ class Weights {
     if (key.ends_with(".w1") || key.ends_with(".w2") || key.ends_with(".routed_expert_down_proj")) return 5;
     return 8;
   }
-  void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets) {
+  void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets, LearnedProjections& learned, DraftOverlay& draft) {
     Buffer source(kStage), scales(kStage/16), error(sizeof(int));
     std::vector<uint16_t> raw(kStage/2);
     std::vector<float> qs(kStage/64);
@@ -298,9 +322,17 @@ class Weights {
       for (int i=0;i<n;i+=step) {
         const int rows=std::min(n-i,step);
         const size_t start=size_t(source_row+i)*k, count=size_t(rows)*k;
-        read(name,start*2,count*2,raw.data());
-        Buffer::Upload(w,raw.data(),count*2);
-        if (schema.contains(scale)) {
+        auto* trained=draft.Find(name,start*2,count*2);
+        if (trained) {
+          schema.at(name).resident=false;
+          if (schema.contains(scale)) schema.at(scale).resident=false;
+          Buffer::Upload(w,trained,count*2);
+        } else {
+          read(name,start*2,count*2,raw.data());
+          Buffer::Upload(w,raw.data(),count*2);
+        }
+        // The drafter file already supplies the learned BF16 values.
+        if (!trained && schema.contains(scale)) {
           // Match the official projection before requantizing. The BF16
           // source already carries the exponent, not an unscaled FP8 code.
           read(scale,start/8,count/8,qs.data());
@@ -320,9 +352,19 @@ class Weights {
     };
     for (size_t i=0;i<kPattern.size();++i) if (kPattern[i]=='M') {
       const auto p="layers."+std::to_string(i)+".attention.";
-      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,4);
+      auto input=grouped_[p+"input"].AllocateFormat(kernels::kGdpInput,kWidth,learned.Format(p+"input",4));
+      const bool imported=learned.Load<Buffer>(p+"input",input);
       int first=0;
-      for (auto part:{"wq","wk","wv","wo_gate"}) first+=append(p+part,input,first);
+      for (auto part:{"wq","wk","wv","wo_gate"}) {
+        const auto key=p+part;
+        if (imported) {
+          const auto name=key+".weight";
+          schema.at(name).resident=false;
+          first+=int(schema.at(name).shape[0]);
+          if (schema.contains(key+".qscale_weight")) schema.at(key+".qscale_weight").resident=false;
+        } else first+=append(key,input,first);
+      }
+      Require(first==input.n,"incomplete GDP input");
       auto logits=grouped_[p+"logits"].Allocate(kernels::kGdpLogits,kWidth);
       const int beta_start=append(p+"w_decay",logits,0);
       append(p+"w_beta",logits,beta_start);
@@ -344,7 +386,14 @@ class Weights {
         continue;
       }
       const int bits=ProjectionBits(key,t.shape[0],t.shape[1]);
-      append(key,grouped_[key].Allocate(t.shape[0],t.shape[1],bits),0);
+      const int fmt=learned.Format(key,bits);
+      Require(fmt==bits || (bits!=8 && (fmt==2 || fmt==3 || fmt==4 || fmt==kernels::lowbit::kQ3G16)),
+              "unsupported change of width");
+      auto dst=grouped_[key].AllocateFormat(t.shape[0],t.shape[1],fmt);
+      if (learned.Load<Buffer>(key,dst)) {
+        schema.at(name).resident=false;
+        if (schema.contains(key+".qscale_weight")) schema.at(key+".qscale_weight").resident=false;
+      } else append(key,dst,0);
     }
     int invalid;
     Buffer::Fetch(&invalid,bad,sizeof(invalid));
@@ -417,6 +466,7 @@ class Weights {
   }
   std::deque<Buffer> scale_slabs_;
   size_t scale_free_=0;
+  Buffer hot_;
   std::unordered_map<std::string,GroupedMatrix> grouped_;
   Buffer filters_;
   std::array<kernels::GdpWeights,kGdp> gdp_;
@@ -434,7 +484,7 @@ class Weights {
     std::array<uint64_t,4> sizes{};
     for (const auto& [key,t] : schema)
       if (t.resident && !CompactScales(key)) sizes[index.at(key)] += Aligned(t.Bytes());
-    for (int i=0; i<4; ++i) arenas_[i].Allocate(sizes[i]);
+    for (int i=0; i<4; ++i) if (sizes[i]) arenas_[i].Allocate(sizes[i]);
     for (const auto& [key,t] : schema) {
       if (!t.resident || CompactScales(key)) continue;
       auto i = index.at(key);
@@ -445,9 +495,14 @@ class Weights {
   void MakeTables() {
     std::vector<const uint8_t*> pointers;
     auto group = [&](const std::string& prefix) {
+      const auto first=pointers.size();
       for (const auto* name : {".w1.weight",".w1.weight_scale",".w2.weight",".w2.weight_scale"})
         for (int i=0;i<kExperts;++i)
           pointers.push_back(address_.at(prefix + ".experts." + std::to_string(i) + name));
+      // W1 and W2 are always replaced together. Select the kernel once
+      // per layer so untouched layers use the original register budget.
+      for (size_t i=first;i<first+kExperts;++i)
+        if (reinterpret_cast<uintptr_t>(pointers[i])&3u) mixed_[first/(4*kExperts)]=true;
     };
     for (size_t i=1;i<kPattern.size();++i)
       if (kPattern[i]=='E') group("layers." + std::to_string(i-1));
@@ -459,6 +514,7 @@ class Weights {
   std::array<Buffer,4> arenas_;
   std::unordered_map<std::string,uint8_t*> address_;
   Buffer tables_;
+  std::array<bool,kMoe+1> mixed_{};
 };
 
 // Resolve names only while loading. The forward pass uses the same typed
@@ -485,6 +541,7 @@ struct ExpertWeights {
   const float* bias;
   const uint8_t* const* table;
   DenseWeights shared;
+  bool mixed;
 };
 struct RecurrentWeights {
   Lossless q,k,v,gate;
@@ -625,7 +682,7 @@ struct WeightPlan {
   ExpertWeights Experts(const std::string& p, int index) const {
     return {Projection(p+"gate"),Projection(p+"routed_expert_down_proj"),
             w_.Bf(p+"routed_expert_norm.weight"),Projection(p+"routed_expert_up_proj"),
-            w_.Float(p+"router_biases"),w_.Experts(index),Dense(p+"shared_experts.",kInner)};
+            w_.Float(p+"router_biases"),w_.Experts(index),Dense(p+"shared_experts.",kInner),w_.Mixed(index)};
   }
   RecurrentWeights GdpLayer(const std::string& p, int index) const {
 #ifdef __HIPCC__

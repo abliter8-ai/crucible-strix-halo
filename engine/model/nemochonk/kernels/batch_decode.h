@@ -7,7 +7,7 @@ namespace linear {
 // GroupRoutes gives W1 and W2 the same permutation. Keep the physical
 // column and wave indices, so W2 uses the same channel rotation as AR.
 // Separate the rare wide groups to keep the singleton path register-light.
-template<int K, int N, bool Striped, int Max, int Cols, bool Packed>
+template<int K, int N, bool Striped, int Max, int Cols, bool Packed, bool Mixed=true>
 __device__ __forceinline__ void DecodeGroup(
     ExpertTable table, Tile tile, const int* perm, const float* x, float* y, bool activate) {
   const int* slots=perm+tile.first;
@@ -17,7 +17,7 @@ __device__ __forceinline__ void DecodeGroup(
     return;
   }
   auto run=[&]<int Count>(int start,int valid) {
-    ExpertRows<kCold,K,N,K==4096,Count,Striped,Cols,Packed>(table,tile.expert,slots+start,x,y,activate,valid);
+    ExpertRows<kCold,K,N,K==4096,Count,Striped,Cols,Packed,Mixed>(table,tile.expert,slots+start,x,y,activate,valid);
   };
   if constexpr (Max==4) {
     if (tile.span==1) run.template operator()<1>(0,1);

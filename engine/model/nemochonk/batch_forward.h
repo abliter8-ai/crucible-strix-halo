@@ -202,7 +202,7 @@ inline void Network::VerifyTree(int pos,TreeWindow window,const AcceptRows& acce
       // (src >= d always), so hidden states, KV, logits, and ABI stay hole-free.
       for (int j=0;j<kDsa;++j) slot_->kv[j].Promote(pos+d,pos+src);
       Buffer::Copy(a_->hidden+d*kWidth,a_->hidden+src*kWidth,kWidth*sizeof(float));
-      if (screened_) Buffer::Copy(Screen()->hidden+d*kWidth,Screen()->hidden+src*kWidth,kWidth*sizeof(float));
+      if (screened_) Buffer::Copy(ScreenHidden()+d*kWidth,ScreenHidden()+src*kWidth,kWidth*sizeof(float));
       Buffer::Copy(a_->logits+d*kVocab,a_->logits+src*kVocab,kVocab*sizeof(float));
       if (slot_->race.temperature>0) packets_[d]=packets_[src];
       else selected_[d]=selected_[src];

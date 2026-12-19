@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "lowbit.h"
 #include "mxfp8.h"
 
 namespace crucible::nemochonk::kernels::g64 {
@@ -11,7 +12,26 @@ struct Matrix {
   int bits = 8;
   int pitch = 0;  // Split vocabulary projections write slices of a full logit row.
   bool row_major = false;  // Contiguous per-row Q6 layout for output_tail random/band access.
+  int group = 0;  // Weights per scale. Zero selects 32 below eight bits and 64 at eight.
 };
+
+// Template code of a low matrix: 4 to 6 for the fitted formats, and
+// lowbit::kQ2, kQ3 and kQ3G16 for imported GSQ codes. Zero for Q8.
+inline int LowFormat(const Matrix& a) { return a.panel ? 0 : lowbit::Format(a.bits, a.group); }
+
+// Call f<Format>() for a low matrix. Returns false for any other matrix.
+template <class F>
+inline bool LowVisit(const Matrix& a, F&& f) {
+  switch (LowFormat(a)) {
+    case lowbit::kQ2: f.template operator()<lowbit::kQ2>(); return true;
+    case lowbit::kQ3: f.template operator()<lowbit::kQ3>(); return true;
+    case lowbit::kQ3G16: f.template operator()<lowbit::kQ3G16>(); return true;
+    case 4: f.template operator()<4>(); return true;
+    case 5: f.template operator()<5>(); return true;
+    case 6: f.template operator()<6>(); return true;
+  }
+  return false;
+}
 
 // Keep one cache line of nibbles together. A verify wave visits four
 // lines; a WMMA tile consumes four successive 32-element slices of each.
@@ -77,8 +97,75 @@ inline hipError_t PackLow(const uint16_t* src, Matrix a, int* bad, uint8_t* extr
   return hipGetLastError();
 }
 
+// Direct import of GSQ codes. One thread writes the 16 codes of one lane
+// unit, and the scale of its group, with no fit and no rounding: the packed
+// codes are the source codes. `codes` holds rows x k signed codes, row-major,
+// and `scales` one BF16 per group in the same order. Other rows keep their
+// bytes. A code outside the format or a nonfinite scale sets *bad.
+template <int F>
+__global__ void ImportLowGroups(const int8_t* codes, const uint16_t* scales, Matrix a, int first, int rows,
+                                int* bad) {
+  constexpr int bits = lowbit::CodeBits(F), low = -(1 << (bits - 1)), high = (1 << (bits - 1)) - 1;
+  const unsigned unit = blockIdx.x * blockDim.x + threadIdx.x;
+  if (unit >= unsigned(rows) * (a.k / 16)) return;
+  const unsigned r = unit / (a.k / 16), j = unit % (a.k / 16) * 16, row = first + r;
+  const int8_t* src = codes + size_t(r) * a.k + j;
+  uint64_t word[2] = {0, 0};
+  bool invalid = false;
+#pragma unroll
+  for (int t = 0; t < 16; ++t) {
+    const int c = src[t];
+    invalid |= c < low || c > high;
+    const uint64_t v = unsigned(c) & ((1u << bits) - 1);
+    if constexpr (F == 5 || F == 6) word[t / 8] |= v << ((t & 7) * bits);
+    else word[0] |= v << (t * bits);
+  }
+  const uint16_t scale = scales[(size_t(r) * a.k + j) / lowbit::Group(F)];
+  invalid |= !lowbit::FiniteScale(scale);
+  if (invalid) atomicExch(bad, 1);
+  const unsigned at = lowbit::Tile(F, row, j, a.k);
+  if constexpr (F == lowbit::kQ3G16) {
+    reinterpret_cast<uint64_t*>(a.values)[at / 16] = word[0] | uint64_t(scale) << 48;
+    return;
+  }
+  if (!(j & 31)) a.scales[(row * a.k + j) / 32] = scale;
+  if constexpr (F == lowbit::kQ2) {
+    reinterpret_cast<uint32_t*>(a.values)[at / 16] = uint32_t(word[0]);
+  } else if constexpr (F == lowbit::kQ3) {
+    // The two units of a group share its middle word. Store 16-bit pieces.
+    auto* dst = reinterpret_cast<uint16_t*>(a.values) + at / 32 * 6 + (j / 16 & 1) * 3;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) dst[i] = uint16_t(word[0] >> (16 * i));
+  } else if constexpr (F == 4) {
+    reinterpret_cast<uint64_t*>(a.values)[at / 16] = word[0];
+  } else {
+    auto* extra = a.values + unsigned(a.n * a.k) / 2;
+    reinterpret_cast<uint32_t*>(a.values)[at / 8] = uint32_t(word[0]);
+    reinterpret_cast<uint32_t*>(a.values)[at / 8 + 1] = uint32_t(word[1]);
+    if constexpr (F == 5) reinterpret_cast<uint16_t*>(extra)[at / 16] = (word[0] >> 32) | (word[1] >> 32) << 8;
+    else reinterpret_cast<uint32_t*>(extra)[at / 16] = uint32_t(word[0] >> 32) | uint32_t(word[1] >> 32) << 16;
+  }
+}
+
+// `a` is the complete matrix. Rows first..first+rows-1 are written (all rows
+// when rows is zero). The source buffers hold only those rows.
+inline hipError_t ImportLow(Matrix a, const int8_t* codes, const uint16_t* scales, int* bad, int first = 0,
+                            int rows = 0) {
+  if (!rows) rows = a.n - first;
+  const int format = LowFormat(a);
+  if (!lowbit::Shape(format, first, rows, a.n, a.k) || !codes || !scales || !bad || !a.values ||
+      (format != lowbit::kQ3G16 && !a.scales))
+    return hipErrorInvalidValue;
+  const int grid = (rows * (a.k / 16) + 255) / 256;
+  LowVisit(a, [&]<int F>() { ImportLowGroups<F><<<grid, 256>>>(codes, scales, a, first, rows, bad); });
+  return hipGetLastError();
+}
+
 // Sixteen codes use one aligned 64-bit load and, above four bits, a
 // parallel 16- or 32-bit load. Only two codes cross a word boundary.
+// The imported formats need one load: 32 bits for sixteen two-bit codes,
+// 64 bits for sixteen three-bit codes. With one scale per 16 weights the
+// scale fills the upper 16 bits of that load (lowbit.h).
 template <int Bits, bool Stream = false, bool Head = false>
 struct Block {
   using PackedCodePair = unsigned __attribute__((ext_vector_type(2)));
@@ -86,8 +173,38 @@ struct Block {
   unsigned hi = 0;
   float scale;
   __device__ __forceinline__ Block(Matrix a, unsigned row, unsigned j) {
+    static_assert(lowbit::Valid(Bits));
     // The Q4 screen has ordinary row-major codes and one scale per 64.
     static_assert(!Head || Bits == 4);
+    if constexpr (Bits == lowbit::kQ2) {
+      const unsigned i = lowbit::Tile(Bits, row, j, a.k) / 16;
+      if constexpr (Stream) {
+        const auto w = StreamRsrc(reinterpret_cast<const uint32_t*>(a.values), a.n * a.k / 4);
+        lo[0] = __builtin_amdgcn_raw_buffer_load_b32(w, i * 4, 0, linear::kCold);
+      } else
+        lo[0] = reinterpret_cast<const uint32_t*>(a.values)[i];
+      lo[1] = 0;
+      scale = format::Expand(a.scales[(row * a.k + j) / 32]);
+      return;
+    }
+    if constexpr (Bits == lowbit::kQ3) {
+      // A group of 32 codes is three words. The second unit of a group
+      // starts 16 bits into the middle word: load it and the last word.
+      const unsigned i = lowbit::Tile(Bits, row, j, a.k) / 32 * 3 + (j / 16 & 1);
+      PackedCodePair raw;
+      if constexpr (Stream) {
+        const auto w = StreamRsrc(reinterpret_cast<const uint32_t*>(a.values), a.n * a.k / 8 * 3);
+        raw = __builtin_amdgcn_raw_buffer_load_b64(w, i * 4, 0, linear::kCold);
+      } else {
+        raw[0] = reinterpret_cast<const uint32_t*>(a.values)[i];
+        raw[1] = reinterpret_cast<const uint32_t*>(a.values)[i + 1];
+      }
+      const uint64_t codes = (uint64_t(raw[1]) << 32 | raw[0]) >> (j & 16);
+      lo[0] = uint32_t(codes);
+      lo[1] = uint32_t(codes >> 32);
+      scale = format::Expand(a.scales[(row * a.k + j) / 32]);
+      return;
+    }
     const unsigned i = (Head || a.row_major ? row * a.k + j : LowOffset(row, j, a.k)) / 16;
     const auto* extra = a.values + unsigned(a.n * a.k) / 2;
     if constexpr (Stream) {
@@ -105,9 +222,18 @@ struct Block {
       if constexpr (Bits == 5) hi = reinterpret_cast<const uint16_t*>(extra)[i];
       if constexpr (Bits == 6) hi = reinterpret_cast<const uint32_t*>(extra)[i];
     }
-    scale = format::Expand(a.scales[(row * a.k + j) / (Head ? 64 : 32)]);
+    if constexpr (Bits == lowbit::kQ3G16) scale = format::Expand(uint16_t(lo[1] >> 16));
+    else scale = format::Expand(a.scales[(row * a.k + j) / (Head ? 64 : 32)]);
   }
   __device__ __forceinline__ float Value(int t) const {
+    if constexpr (Bits == lowbit::kQ2) return float(int(lo[0] << (30 - 2 * t)) >> 30);
+    if constexpr (lowbit::CodeBits(Bits) == 3) {
+      // Sixteen codes fill 48 bits. Only code 10 crosses the word boundary.
+      const int at = 3 * t;
+      if (at + 3 <= 32) return float(int(lo[0] << (29 - at)) >> 29);
+      if (at >= 32) return float(int(lo[1] << (61 - at)) >> 29);
+      return float(int(((lo[0] >> 30) | (lo[1] << 2)) << 29) >> 29);
+    }
     const unsigned offset = (t & 7) * Bits;
     const unsigned word = lo[t / 8];
     if (offset + Bits <= 32) return float(int(word << (32 - Bits - offset)) >> (32 - Bits));
@@ -262,12 +388,48 @@ __device__ __forceinline__ U32x4 GdpUnpack(unsigned word, float scale) {
   return out;
 }
 
+// The direct GDP product reads 32 weights of one output column at a time.
+// Formats with one load per group: Q4, and the imported formats.
+template <int F>
+inline constexpr bool kGdpDirect = F == 4 || F == lowbit::kQ2 || F == lowbit::kQ3 || F == lowbit::kQ3G16;
+
+// Code t of 32 in the words of one imported group (lowbit.h).
+template <int F>
+__device__ __forceinline__ int GdpCode(U32x4 w, int t) {
+  if constexpr (F == lowbit::kQ2) return int(w[t / 16] << (30 - 2 * (t % 16))) >> 30;
+  // Q3_G32: 96 contiguous bits. Q3_G16: two units of 48 code bits.
+  const int base = F == lowbit::kQ3G16 ? t / 16 * 2 : 0, at = 3 * (F == lowbit::kQ3G16 ? t % 16 : t);
+  const int i = base + at / 32, shift = at % 32;
+  if (shift + 3 <= 32) return int(w[i] << (29 - shift)) >> 29;
+  return int(((w[i] >> shift) | (w[i + 1] << (32 - shift))) << 29) >> 29;
+}
+
+// Weights 8i..8i+7 of an imported group, with the rounding and the pair
+// packing of GdpUnpack.
+template <int F>
+__device__ __forceinline__ U32x4 GdpExpand(U32x4 w, const float* scale, int i) {
+  U32x4 out;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    unsigned pair[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int t = 8 * i + 2 * q + h;
+      const unsigned bits = __float_as_uint(float(GdpCode<F>(w, t)) * scale[F == lowbit::kQ3G16 ? t / 16 : 0]);
+      pair[h] = bits + 0x7fff + ((bits >> 16) & 1);
+    }
+    out[q] = __builtin_amdgcn_perm(pair[1], pair[0], 0x07060302u);
+  }
+  return out;
+}
+
 // Project a 256 x 128 tile without a global BF16 weight buffer. Each
 // thread loads 32 weights for one of two K slices. Both slices stay in
 // LDS while we stream one input slice at a time through the other 16 KiB.
-template<class Output>
+template<int F, class Output>
 static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const uint16_t* __restrict__ x,
                                                         Output* __restrict__ y) {
+  static_assert(kGdpDirect<F>);
   using namespace linear;
   constexpr int k = 3072, n = 18432;
   __shared__ U32x4 a[2][4][128], b[2][4][128];
@@ -293,11 +455,21 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
   const int stripe = t / 32 * 16 + lane, half = t / 16 % 2;
   const int col = cx * 128 + stripe;
   U32x4 weights;
-  float scale;
+  float scale[2];
   auto readWeights = [&](int j) {
     const int start = (min(j, k / 32 - 2) + half) * 32;
-    weights = reinterpret_cast<const U32x4*>(matrix.values)[LowOffset(col, start, k) / 32];
-    scale = format::Expand(matrix.scales[(col * k + start) / 32]);
+    if constexpr (F == lowbit::kQ2 || F == lowbit::kQ3) {
+      // Two or three words per group.
+      constexpr int words = F == lowbit::kQ2 ? 2 : 3;
+      const auto* src = reinterpret_cast<const uint32_t*>(matrix.values) + lowbit::Tile(F, col, start, k) / 32 * words;
+      weights = U32x4{src[0], src[1], words == 3 ? src[2] : 0u, 0u};
+    } else
+      weights = reinterpret_cast<const U32x4*>(matrix.values)[LowOffset(col, start, k) / 32];
+    if constexpr (F == lowbit::kQ3G16) {
+      scale[0] = format::Expand(uint16_t(weights[1] >> 16));
+      scale[1] = format::Expand(uint16_t(weights[3] >> 16));
+    } else
+      scale[0] = format::Expand(matrix.scales[(col * k + start) / 32]);
   };
   read(0);
   readWeights(0);
@@ -305,7 +477,10 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
   for (int j = 0; j < k / 32; j += 2) {
     U32x4 rb[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) rb[i] = GdpUnpack(weights[i], scale);
+    for (int i = 0; i < 4; ++i) {
+      if constexpr (F == 4) rb[i] = GdpUnpack(weights[i], scale[0]);
+      else rb[i] = GdpExpand<F>(weights, scale, i);
+    }
 #pragma unroll
     for (int slice = 0; slice < 2; ++slice) {
       PanelSync();
@@ -353,33 +528,42 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
 // scan, including when the weight expansion spans several prompt panels.
 inline hipError_t ProjectGdpTiles(Matrix a, const uint16_t* packed, uint16_t* y, int rows,
                                   uint16_t* tile, bool direct) {
-  if (a.bits != 4 || a.n != 18432 || a.k != 3072 || rows <= 0 || rows % 512) return hipErrorInvalidValue;
+  if (!LowFormat(a) || a.n != 18432 || a.k != 3072 || rows <= 0 || rows % 512) return hipErrorInvalidValue;
   const int blocks = rows * a.n / (256 * 128);
-  if (direct) {
-    GdpProduct<<<blocks, 256>>>(a, packed, y);
-  } else {
-    ExpandTile<4><<<a.n * a.k / 4096, 256>>>({a}, tile, a.k);
-    const auto status = hipGetLastError();
-    if (status != hipSuccess) return status;
-    TileProduct<256, true, true><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
-  }
+  // The fitted five- and six-bit formats keep a second plane: expand them.
+  bool done = false;
+  LowVisit(a, [&]<int F>() {
+    if constexpr (kGdpDirect<F>) {
+      if (direct) {
+        GdpProduct<F><<<blocks, 256>>>(a, packed, y);
+        done = true;
+        return;
+      }
+    }
+    ExpandTile<F><<<a.n * a.k / 4096, 256>>>({a}, tile, a.k);
+  });
+  if (done) return hipGetLastError();
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  TileProduct<256, true, true><<<blocks, 256>>>(packed, tile, y, a.n, a.k);
   return hipGetLastError();
 }
 
 template <bool Round>
 inline hipError_t ProjectTiles(Matrix a, const uint16_t* packed, float* y, int rows, uint16_t* tile) {
   // Longer batches amortize the separate expansion across more blocks.
-  if (Round && rows <= 2048 && a.bits == 4 && a.n == 18432 && a.k == 3072) {
-    GdpProduct<<<rows * a.n / (256 * 128), 256>>>(a, packed, y);
-    return hipGetLastError();
+  if (Round && rows <= 2048 && a.n == 18432 && a.k == 3072) {
+    bool done = false;
+    LowVisit(a, [&]<int F>() {
+      if constexpr (kGdpDirect<F>) {
+        GdpProduct<F><<<rows * a.n / (256 * 128), 256>>>(a, packed, y);
+        done = true;
+      }
+    });
+    if (done) return hipGetLastError();
   }
   const int grid = a.n * a.k / 4096;
-  if (a.bits == 4)
-    ExpandTile<4><<<grid, 256>>>({a}, tile, a.k);
-  else if (a.bits == 5)
-    ExpandTile<5><<<grid, 256>>>({a}, tile, a.k);
-  else
-    ExpandTile<6><<<grid, 256>>>({a}, tile, a.k);
+  if (!LowVisit(a, [&]<int F>() { ExpandTile<F><<<grid, 256>>>({a}, tile, a.k); })) return hipErrorInvalidValue;
   auto status = hipGetLastError();
   if (status != hipSuccess) return status;
   const int blocks = rows * a.n / (128 * 128);
@@ -422,9 +606,12 @@ __device__ __forceinline__ float DecodeRow(const float (&sums)[Rows], unsigned l
 
 // Four columns halve the input traffic on the wide Q4 projection and
 // packed batches. Keep two for 32 rows to bound the accumulator count.
+// The imported two- and three-bit formats unpack like Q4: one load per unit.
+template <int Bits>
+inline constexpr bool kOneLoad = Bits <= 4 || Bits == lowbit::kQ3G16;
 template <int Bits, int Rows, bool Packed = false>
 inline constexpr int kLowCols = Rows == 1 ? 1 :
-    (Packed ? Rows <= 16 : Bits == 4 && (Rows >= 3 && Rows <= 6)) ? 4 : 2;
+    (Packed ? Rows <= 16 : kOneLoad<Bits> && (Rows >= 3 && Rows <= 6)) ? 4 : 2;
 
 // Unpack each weight once per wave. Stage up to four rows at a time for
 // wide batches. Finish one row before the next to bound live FMA chains.

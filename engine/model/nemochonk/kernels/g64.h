@@ -170,10 +170,9 @@ inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_
     if (tile && a.bits!=8 && rows%512==0) return ProjectTiles<Round>(a,packed,y,rows,tile);
     if constexpr (!Round) return hipErrorInvalidValue;
     dim3 grid(a.n/128,rows/128);
-    if (a.bits==4) LowPanel<4><<<grid,256>>>(a,packed,y);
-    else if (a.bits==5) LowPanel<5><<<grid,256>>>(a,packed,y);
-    else if (a.bits==6) LowPanel<6><<<grid,256>>>(a,packed,y);
-    else if constexpr (K==3072) Panel3072<true,true><<<grid,256>>>(a,packed,y,rows);
+    if (LowVisit(a,[&]<int F>() { LowPanel<F><<<grid,256>>>(a,packed,y); })) return hipGetLastError();
+    if (a.bits!=8) return hipErrorInvalidValue;
+    if constexpr (K==3072) Panel3072<true,true><<<grid,256>>>(a,packed,y,rows);
     else PackedDense<K><<<grid,256>>>(a,packed,y);
     return hipGetLastError();
   };
@@ -350,7 +349,7 @@ __device__ __forceinline__ void BatchDot(
     Matrix a,const float* x,float* y,int rows,int stride,bool round,unsigned wave) {
   constexpr int width=Bits==0 ? 32 : 16, cols=Bits==0 ? 1 : 2;
   const unsigned lane=threadIdx.x&31;
-  if constexpr (Bits>=4 && Bits<=6) {
+  if constexpr (lowbit::Valid(Bits)) {
     const unsigned first=wave*kLowCols<Bits,Rows,Packed>;
     if (first<unsigned(a.n)) LowDot<Bits,Rows,Packed>(a,x,y,first,rows,stride,round);
     return;
@@ -468,8 +467,8 @@ static __global__ void PackPrepared(const float* x,uint16_t* y) {
 
 template<int Bits,bool Activate>
 inline hipError_t PreparedBatch(Matrix a,const float* x,float* y,int rows,float* work) {
-  static_assert(Bits==5 || Bits==6);
-  if (a.bits!=Bits || a.panel || rows<1 || rows>32 || a.k<=0 || a.k%512 || a.n<=0 || a.n%16 ||
+  static_assert(lowbit::Valid(Bits));
+  if (LowFormat(a)!=Bits || a.panel || rows<1 || rows>32 || a.k<=0 || a.k%512 || a.n<=0 || a.n%16 ||
       int64_t(a.k)*a.n>INT32_MAX || int64_t(rows)*a.k>INT32_MAX || !work || !x || !y)
     return hipErrorInvalidValue;
   PackPrepared<Activate><<<rows*a.k/256,256>>>(x,reinterpret_cast<uint16_t*>(work));
@@ -489,7 +488,7 @@ inline hipError_t PreparedBatch(Matrix a,const float* x,float* y,int rows,float*
 inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* work,bool round,int stride=0) {
   if (!stride) stride=a.n;
   if (!work || rows<1 || rows>32 || a.k!=3072 || a.panel || a.n<=0 || a.n%32 ||
-      (a.bits!=4 && a.bits!=5 && a.bits!=6 && a.bits!=8) || int64_t(a.n)*a.k>INT32_MAX ||
+      (!LowFormat(a) && a.bits!=8) || int64_t(a.n)*a.k>INT32_MAX ||
       stride<a.n || int64_t(rows-1)*stride+a.n>INT32_MAX)
     return hipErrorInvalidValue;
   PackDecode<<<(rows*a.k+2047)/2048,256>>>(x,work,rows*a.k);
@@ -503,10 +502,7 @@ inline hipError_t ProjectBf(Matrix a,const float* x,float* y,int rows,uint32_t* 
     else if (rows<=16) launch.template operator()<Bits,16>();
     else launch.template operator()<Bits,32>();
   };
-  if (a.bits==4) run.template operator()<4>();
-  else if (a.bits==5) run.template operator()<5>();
-  else if (a.bits==6) run.template operator()<6>();
-  else run.template operator()<8>();
+  if (!LowVisit(a,run)) run.template operator()<8>();
   return hipGetLastError();
 }
 
@@ -514,8 +510,8 @@ template<int Bits>
 inline hipError_t ProjectBatch(Matrix a,const float* x,float* y,int rows,int stride,bool round) {
   if (a.n<=0 || rows<1 || rows>(Bits==0 ? 8 : 32) || stride<a.n) return hipErrorInvalidValue;
   // LowDot reads and writes both columns. Only Q8 masks a partial pair.
-  if constexpr (Bits>=4 && Bits<=6) {
-    if (a.n%2) return hipErrorInvalidValue;
+  if constexpr (lowbit::Valid(Bits)) {
+    if (a.n%2 || LowFormat(a)!=Bits) return hipErrorInvalidValue;
   }
   constexpr int block=linear::kWaves*(Bits==0 ? 1 : 2);
   const int blocks=(a.n+block-1)/block;
@@ -537,17 +533,13 @@ template<bool Round>
 inline hipError_t Project(Matrix a,const float* x,float* y,int rows,bool prefill=false,bool batched=false) {
   // A direct multi-token Target call is a prompt, not a set of independent
   // decode windows. In particular the KL replay starts with 28 prompt rows.
+  hipError_t status=hipSuccess;
   if (batched && rows>4 && rows<=32) {
     if (a.bits==8) return ProjectBatch<8>(a,x,y,rows,a.n,Round);
-    if (rows>6) {
-      if (a.bits==4) return ProjectBatch<4>(a,x,y,rows,a.n,Round);
-      if (a.bits==5) return ProjectBatch<5>(a,x,y,rows,a.n,Round);
-      if (a.bits==6) return ProjectBatch<6>(a,x,y,rows,a.n,Round);
-    }
+    if (rows>6 && LowVisit(a,[&]<int F>() { status=ProjectBatch<F>(a,x,y,rows,a.n,Round); })) return status;
   }
-  if (a.bits==4) return ProjectLow<4,Round>(a,x,y,rows,prefill);
-  if (a.bits==5) return ProjectLow<5,Round>(a,x,y,rows,prefill);
-  if (a.bits==6) return ProjectLow<6,Round>(a,x,y,rows,prefill);
+  if (LowVisit(a,[&]<int F>() { status=ProjectLow<F,Round>(a,x,y,rows,prefill); })) return status;
+  if (a.bits!=8) return hipErrorInvalidValue;
   constexpr int threads=linear::kNemoThreads;
   const unsigned blocks=(a.n+linear::kWaves-1)/linear::kWaves;
   auto launch=[&]<int R>() {

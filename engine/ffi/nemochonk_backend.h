@@ -591,6 +591,9 @@ class NemoSession final : public ffi::SessionBackend {
         race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
       }
       race.screen=!s.request.top_logprobs && !s.request.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
+      // A restricted shortlist cannot represent unrestricted min-p or
+      // grammar support. Keep the native full-logit fallback on those rows.
+      if ((s.grammar || o.temperature>0) && std::getenv("IP575_ACT_PCA")) race.screen=false;
       model_.SetRace(race);
       s.cursor = paged_ ? RestoreOpenedPagedSequence(s, paged_match, best_off, best_full_cid)
                         : cache_.Open(s.cache,s.request,s.images);

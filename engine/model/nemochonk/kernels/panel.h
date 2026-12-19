@@ -213,7 +213,8 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
   // A complete W1 row has two code words. Only escapes need another load.
   const auto* codes=reinterpret_cast<const uint32_t*>(w.scale);
   uint32_t words[2];
-  if constexpr (Packed) __builtin_memcpy(words,codes+col*2,sizeof(words));
+  const HotPlane plane(w.weight);
+  if (Packed && !plane.bits) __builtin_memcpy(words,codes+col*2,sizeof(words));
   Float8 acc[groups][2]={};
 #pragma unroll 1
   for (int j=0;j<768;j+=32) {
@@ -224,10 +225,21 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
       inputs[i]=reinterpret_cast<const U32x4*>(x)[(j/8+t/32)*w.slots+w.base+min(r,span-1)];
     }
     const int at=col*768+j;
-    U32x4 raw;
-    __builtin_memcpy(&raw,w.weight+at/2,sizeof(raw));
-    const format::BfTable lut(Packed ? expert_scales::FromWord<false>(codes,words[j>=384],at/32)
-                                     : w.scale[at/32]);
+    U32x4 weights[4];
+    if (plane.bits) {
+      plane.ReadGroup<768>(at,w.scale,weights);
+    } else {
+      U32x4 raw;
+      __builtin_memcpy(&raw,w.weight+at/2,sizeof(raw));
+      const format::BfTable lut(Packed ? expert_scales::FromWord<false>(codes,words[j>=384],at/32)
+                                       : w.scale[at/32]);
+#pragma unroll
+      for (int p=0;p<4;++p) {
+        unsigned v[4];
+        lut.Unpack(raw[p],v);
+        weights[p]=__builtin_bit_cast(U32x4,v);
+      }
+    }
     if (j) PanelSync();
 #pragma unroll
     for (int i=0;i<loads;++i) {
@@ -235,11 +247,7 @@ __device__ __forceinline__ void FirstBody(PanelStage& stage,PanelExpert w,const 
       if (r<M) stage.a[t/32][r]=inputs[i];
     }
 #pragma unroll
-    for (int p=0;p<4;++p) {
-      unsigned v[4];
-      lut.Unpack(raw[p],v);
-      stage.b[p][t]=__builtin_bit_cast(U32x4,v);
-    }
+    for (int p=0;p<4;++p) stage.b[p][t]=weights[p];
     PanelSync();
 #pragma unroll
     for (int p=0;p<4;p+=2) {
