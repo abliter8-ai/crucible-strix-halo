@@ -77,59 +77,16 @@ void Oracle(crucible::nemochonk::Network& net, const std::vector<int32_t>& ids, 
   net.Reset();
   out << "\"prompt_lp\":[";
   size_t pos=0, scored=0;
-  const bool audit=std::getenv("IP575_ACT_PCA")!=nullptr;
-  std::ostringstream shortlist;
-  size_t hits=0,top1=0,truth=0,kept=0;
-  double mass=0;
   // The exact Huffman readout accepts at most four rows.
   const int kRows = net.PassRows()==crucible::nemochonk::kExactChunk ? 4 : crucible::nemochonk::kLookupRows;
   while (pos < ids.size()) {
     const size_t n = std::min<size_t>(kRows, ids.size()-pos);
     const auto chunk = std::span<const int>(ids.data()+pos,n);
     net.Target(chunk,int(pos),int(n));
-    std::vector<float> reduced;
-    if (audit) {
-      (void)net.Logits(0);
-      reduced.resize(n*crucible::nemochonk::kVocab);
-      net.AuditRows(reduced.data(),int(n));
-    }
     for (size_t row=0; row<n && pos+row+1<ids.size(); ++row) {
       auto logits=net.Logits(int(row)); std::vector<float> v(logits.begin(),logits.end()), lp;
       auto top=Top20(v,lp);
       const auto target=ids[pos+row+1];
-      if (audit) {
-        const float* selected=reduced.data()+row*v.size();
-        std::vector<int32_t> ids_kept;
-        ids_kept.reserve(crucible::nemochonk::kernels::act::cap);
-        for (size_t j=0;j<v.size();++j) {
-          if (selected[j]==-INFINITY) continue;
-          if (!std::isfinite(selected[j]) || selected[j]!=v[j])
-            throw std::runtime_error("shortlist scored a different target logit");
-          ids_kept.push_back(j);
-        }
-        if (ids_kept.size()<size_t(net.Shortlist()) || ids_kept.size()>size_t(net.Shortlist()+512)) throw std::runtime_error("invalid shortlist");
-        for (int id:top) hits+=std::isfinite(selected[id]);
-        top1+=std::isfinite(selected[top.front()]);
-        truth+=std::isfinite(selected[target]);
-        kept+=ids_kept.size();
-        double retain=0;
-        for (int id:ids_kept) retain+=std::exp(double(lp[id]));
-        mass+=retain;
-        std::partial_sort(ids_kept.begin(),ids_kept.begin()+20,ids_kept.end(),[&](int a,int b) {
-          return selected[a]==selected[b] ? a<b : selected[a]>selected[b];
-        });
-        ids_kept.resize(20);
-        if (std::isfinite(selected[target]) && std::find(ids_kept.begin(),ids_kept.end(),target)==ids_kept.end())
-          ids_kept.push_back(target);
-        if (scored) shortlist << ',';
-        shortlist << '{';
-        for (size_t j=0;j<ids_kept.size();++j) {
-          if (j) shortlist << ',';
-          const auto id=ids_kept[j];
-          shortlist << '"' << id << "\":" << std::setprecision(9) << lp[id]-std::log(retain);
-        }
-        shortlist << '}';
-      }
       if (std::find(top.begin(),top.end(),target)==top.end()) top.push_back(target);
       if(scored++) out<<','; EmitTop(out,lp,top);
     }
@@ -137,8 +94,6 @@ void Oracle(crucible::nemochonk::Network& net, const std::vector<int32_t>& ids, 
   }
   net.Synchronize();
   out << ']';
-  if (audit) out << ",\"shortlist_lp\":[" << shortlist.str() << "],\"recall\":[" << top1 << ',' << hits << ','
-                 << truth << ',' << kept << ',' << std::setprecision(16) << mass << ']';
 }
 struct Result {
   std::vector<int> tokens;
@@ -188,7 +143,7 @@ int main(int argc, char** argv) try {
   std::unique_ptr<EngineBackend> engine;
   std::unique_ptr<SessionBackend> session;
   if (a.capture) {
-    if (a.oracle || std::getenv("IP575_ACT_PCA")) throw std::runtime_error("capture mode conflict");
+    if (a.oracle) throw std::runtime_error("capture mode conflict");
     std::string name;
     if (!(std::cin>>name) || name!="public-pca") throw std::runtime_error("expected public calibration input");
     std::vector<int> ids;

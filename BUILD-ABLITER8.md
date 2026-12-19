@@ -8,8 +8,9 @@ Companion repo & weights: [abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ
 - **GSQ-RCO dense overlay loader (`overlay.h`, `weights.h`, `g32.h`, `g64.h`):** Enabled via `IP575_GSQ_DIR=/path/to/c4`.
 - **Hot-128 low-bit (`Q3`/`Q2`) routed expert loader & kernels (`hot_loader.h`, `hot_device.h`, `lowbit.h`):** Enabled via `IP575_HOT_DIR=/path/to/w4-full`.
 - **Generic MTP draft overlay loader (`draft_loader.h`):** Loads 17-tensor BF16 or 18-tensor (with FP32 router bias) speculative drafter overlays via `IP575_DRAFT_OVERLAY`.
-- **Act-PCA head screening (`kernels/act_head.h`, `kernels/act_radix.inc`).**
 - **Rollout capture & qualification harnesses (`ip575/`):** `rollout.cc`, `panel.cc`, `fq_fixture.h`, and `test_hot.hip`.
+
+All additions on this branch are clean Apache-2.0 (the experimental `Act-PCA` / `act_radix.inc` screening code derived from AGPL-3.0 `fastasfuck` has been removed).
 
 ## Verified Results (AMD Strix Halo `gfx1151`)
 

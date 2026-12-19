@@ -10,7 +10,6 @@
 #include "gpu_forward.h"
 #include "vision_gpu.h"
 #include "kernels/head_screen.h"
-#include "kernels/act_head.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -258,8 +257,6 @@ class Network final : public Model {
     InitAblationArena();
 #ifdef __HIPCC__
     if (vision) vision_ws_.Init();
-    const auto* basis=std::getenv("IP575_ACT_PCA");
-    Require(!basis || (!exact_ && *basis),"Act-PCA requires the normal Q8/Q6 target");
     if (!exact_) {
       HIP_OK(kernels::linear::InitActivationTable(a_->gpu.activation,a_->gpu.dense_activation));
       HIP_OK(hipMemsetAsync(&a_->gpu.output_done,0,sizeof(unsigned),nullptr));
@@ -282,27 +279,11 @@ class Network final : public Model {
       // Even when the target uses PCA the drafter still owns this table.
       screen_.Allocate(kernels::screen::kBytes);
       HIP_OK(kernels::screen::Build(plan_.target_head,plan_.target_tail,Screen()));
-      if (basis) {
-        act_storage_.Allocate(sizeof(kernels::act::Workspace));
-        act_=reinterpret_cast<kernels::act::Workspace*>(act_storage_.Data());
-        const char* size=std::getenv("IP575_SHORTLIST");
-        if (size) {
-          Require(std::string_view(size)=="1536" || std::string_view(size)=="4096","invalid shortlist");
-          shortlist_=std::atoi(size);
-        }
-        kernels::act::Build(plan_.target_head,plan_.target_tail,act_,basis,shortlist_);
-      }
     }
 #else
     scratch_.Allocate(dsa_scratch_bytes(capacity));
 #endif
   }
-#ifdef __HIPCC__
-  ~Network() override {
-    if (act_) std::fprintf(stderr,"IP575 lm_head_2s shortlist_rows=%llu full_rows=%llu audit_rows=%llu\n",
-                           selected_rows_,full_rows_,audit_rows_);
-  }
-#endif
   void Configure(int slots, bool resume) override {
     Require(slots>0 && slots<=kMaxSlots,"invalid slot count");
     // Even a single slot can verify an eight-row prompt match.
@@ -821,19 +802,9 @@ class Network final : public Model {
   void VerifyTree(int pos,TreeWindow window,const AcceptRows&);
   void SetRace(Race race) override { slot_->race=race; }
 #ifdef IP575_PANEL
-  int Shortlist() const { return shortlist_; }
   void CaptureRows(float* out,int n) const {
     Require(n>0 && n<=PassRows(),"invalid capture size");
     Buffer::Fetch(out,a_->hidden,size_t(n)*kWidth*sizeof(float));
-  }
-  void AuditRows(float* out,int n) {
-    // Teacher-forced rows use full logits. Re-score their existing hidden
-    // states separately, so ABI requests cannot mask missed winners.
-    Require(act_ && !screened_ && !pass_ && n==logit_rows_ && n<=kLookupRows && !host_.empty(),
-            "invalid paired shortlist audit");
-    audit_rows_+=n;
-    HIP_OK(kernels::act::Project(plan_.target_head,plan_.target_tail,act_,a_->hidden,a_->logits,a_->x,n,shortlist_));
-    Buffer::Fetch(out,a_->x,size_t(n)*kVocab*sizeof(float));
   }
 #endif
   const Packet* Candidates(int row) const override {
@@ -873,7 +844,7 @@ class Network final : public Model {
     HIP_OK(kernels::g64::DraftScreenBands(ScreenFullMatrix(),hidden,logits,prior,head.n,rows,true));
   }
   void BatchHead(const float*,int);
-  float* ScreenHidden() const { return act_ ? act_->hidden : Screen()->hidden; }
+  float* ScreenHidden() const { return Screen()->hidden; }
   kernels::screen::Table* Screen() const {
     return reinterpret_cast<kernels::screen::Table*>(screen_.Data());
   }
@@ -890,17 +861,12 @@ class Network final : public Model {
       screened_=race.screen && race.margin>=-6 && race.margin<=0;
       margin=std::min(margin,race.margin);
     }
-    if (act_) {
-      if (screened_) selected_rows_+=rows;
-      else full_rows_+=rows;
-    }
     if (!screened_) {
       HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,prior,rows,
                                    reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
       return prior;
     }
-    if (act_) HIP_OK(kernels::act::Project(plan_.target_head,plan_.target_tail,act_,h,prior,a_->x,rows,shortlist_));
-    else HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
+    HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
     return a_->x;
   }
   void ProposeBatch(std::span<const DecodeRow>,gpu::Windows&);
@@ -1404,10 +1370,7 @@ class Network final : public Model {
   uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }
   Buffer tiles_;
   std::array<kernels::WideFactors,kPattern.size()> wide_{};
-  Buffer metadata_, packed_logits_, screen_, act_storage_;
-  int shortlist_=1536;
-  kernels::act::Workspace* act_=nullptr;
-  unsigned long long selected_rows_=0, full_rows_=0, audit_rows_=0;
+  Buffer metadata_, packed_logits_, screen_;
   bool screened_=false;
   const gpu::Pass* pass_=nullptr;
   gpu::Pass* DevicePass() const { return reinterpret_cast<gpu::Pass*>(metadata_.Data()); }
