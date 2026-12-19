@@ -11,10 +11,20 @@ Companion repo & weights: [abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ
 - **Act-PCA head screening (`kernels/act_head.h`, `kernels/act_radix.inc`).**
 - **Rollout capture & qualification harnesses (`ip575/`):** `rollout.cc`, `panel.cc`, `fq_fixture.h`, and `test_hot.hip`.
 
-## Verified Pre-Depth-5 Results (`C4` + `r3b`, AMD Strix Halo `gfx1151`)
+## Verified Results (AMD Strix Halo `gfx1151`)
 
-- **`orig_prose` (`n=256`, `C=1`, `T=0`, `spec=5`, 3-run mean):** **`106.79` tok/s** lookup off / **`108.67` tok/s** `--lookup 7` (`1.781 GB/token`, `3.036 tok/pass`) vs stock control `99.41 / 102.71`.
-- **Cold 8K / 512-output `C=1..8` (`120/120` complete, `0` errors / evictions):** `C=1 77.28`, `C=2 104.31` all-decode (`65.66` full window / `42.17` stream), `C=4 135.60` all-decode (`62.88` / `23.90`), `C=8` **`162.02` all-decode** (`61.60` / `13.11`).
+- **`C4` + `r3b` — `orig_prose` (`n=256`, `C=1`, `T=0`, `spec=5`, 3-run mean):** **`106.79` tok/s** lookup off / **`108.67` tok/s** `--lookup 7` (`1.781 GB/token`, `3.036 tok/pass`) vs stock control `99.41 / 102.71`.
+- **`C4` + `r3b` — Cold 8K / 512-output `C=1..8` (`120/120` complete, `0` errors / evictions):** `C=1 77.28`, `C=2 104.31` all-decode (`65.66` full window / `42.17` stream), `C=4 135.60` all-decode (`62.88` / `23.90`), `C=8` **`162.02` all-decode** (`61.60` / `13.11`).
+- **Wave 4 static per-expert hot-dispatch (`engine/model/nemochonk/kernels/decode.h`):**
+  - Removes mixed-format dispatch overhead inside the inner expert loop so native MXFP4 routes pay zero penalty.
+  - **59-prompt panel (`W4` + `r3b`):** **`85.17 → 96.69` tok/s (`+13.54%`)**, `32.54 → 28.66` ms/pass (`−3.88` ms, `95.8%` of gap recovered), faster on `59/59` prompts, token-ID SHA-identical (`15,104/15,104`).
+  - **`W4-opt` + `r3b` — Cold 8K / 512-output `C=1..8` (`96/96` complete, `0` errors / loops / evictions):** `C=1 76.97`, `C=2 102.15` all-decode (`62.60` full window / `41.40` stream), `C=4 132.19` all-decode (`59.67` / `22.83`), `C=8` **`156.92` all-decode** (`58.19` / `12.48`).
+- **Calibrated `W4` Depth-5 drafter (`w4-d5-c4d5`, `1.35×` `mtp_norm.weight`):**
+  - **59-prompt panel (`W4-opt`):** **`97.52` tok/s** (`+0.85%` vs `r3b` `96.69`, `+14.5%` vs unoptimised `85.17`), **`2.859` tok/pass**, `29.32` ms/pass, `59/59` exact parity.
+
+## Included Upstream Fix
+
+- **Multi-turn NemoChonk KV prefix caching (`rust/crucible-server/src/cli/native_tokenizer.rs`):** Cherry-picked from [jaedync/crucible-strix-halo#173](https://github.com/jaedync/crucible-strix-halo/pull/173) (credit: `@Cheblan`). Fixes `cache_prefix_tokens` (strips trailing empty `[THINK][/THINK]` pair omitted from history) and enables `shared_prefix_tokens` (matches first `[INST]` token id `3`).
 
 ## Build (ROCm `gfx1151`)
 
@@ -23,4 +33,4 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_ARCH=gfx1151 -DCMA
 cmake --build build --target ip575_panel crucible_nemochonk_rollout
 ```
 
-*Depth-5 trained drafter overlays and the Wave 4 packed-lookup low-bit kernel optimisation will land on this branch once live GPU benchmarks complete.*
+*Calibrated `C4` Depth-5 59-prompt numbers will be added once the live GPU run completes.*
