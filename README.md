@@ -1,6 +1,8 @@
 # Crucible
 
-> **abliter8-ai fork (`abliter8/gsq-rco-v050`, based on `v0.50.0`):** Adds NemoChonk GSQ-RCO overlay loading, hot-128 low-bit expert kernels, generic MTP draft overlay loading, and rollout capture harnesses. See **[BUILD-ABLITER8.md](BUILD-ABLITER8.md)** and the companion repo **[abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)**.
+> **abliter8-ai fork (`abliter8/gsq-rco-v050`, based on `v0.50.0`):**
+> - **MTP Draft Overlay merged upstream!** Our Apache-2.0 `--draft-overlay` / `--draft-overlay-sha256` loader ([`jaedync/crucible-strix-halo#177`](https://github.com/jaedync/crucible-strix-halo/pull/177)) is **merged into upstream `jaedync/crucible-strix-halo` (`v0.51.2+`)**. If you run stock NemoChonk weights with our calibrated `s125` MTP drafter, **track upstream directly — no fork needed**.
+> - **When this fork is still needed:** Only for loading our custom **GSQ-RCO `C4` dense overlay** or **experimental `Wave 4` low-bit hot-expert kernels** and rollout capture harnesses. See **[BUILD-ABLITER8.md](BUILD-ABLITER8.md)** and the companion repo **[abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)**.
 
 A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving Mistral 5 Nano and four other MoE families.
 
