@@ -1576,6 +1576,7 @@ fn deepseekv41_service_fit_and_completion_response_streaming_and_json() {
             client_request_id: None,
             log: Arc::new(StubLog),
             canary: false,
+            extra_headers: vec![],
         };
         Handler::new(&svc, wire, req).dispatch_raising().unwrap();
         let bytes = reply.lock().unwrap().clone();
@@ -1722,6 +1723,7 @@ fn dsml_http(tag: &str, parts: &[(&str, bool)], stream: bool, history: &str) -> 
         client_request_id: None,
         log: Arc::new(StubLog),
         canary: false,
+        extra_headers: vec![],
     };
     Handler::new(&svc, wire, req).dispatch_raising().unwrap();
     let text = String::from_utf8(reply.lock().unwrap().clone()).unwrap();
@@ -1941,6 +1943,7 @@ fn regression_h2_http_multiturn_without_reasoning_emits_no_history_think_open() 
         client_request_id: None,
         log: Arc::new(StubLog),
         canary: false,
+        extra_headers: vec![],
     };
     Handler::new(&svc, wire, req).dispatch_raising().unwrap();
     assert_eq!(*status.lock().unwrap(), 200);
@@ -2148,6 +2151,7 @@ fn regression_r2_http_numeric_effort_messages_and_responses_endpoints() {
             client_request_id: None,
             log: Arc::new(StubLog),
             canary: false,
+            extra_headers: vec![],
         };
         Handler::new(svc, wire, req).dispatch_raising().unwrap();
         let code = *status.lock().unwrap();
@@ -2769,6 +2773,7 @@ fn deepseekv41_live_multimodal_openai_anthropic_and_prefix_cache() {
             client_request_id: None,
             log: Arc::new(StubLog),
             canary: false,
+            extra_headers: vec![],
         };
         Handler::new(service, wire, req).dispatch_raising().unwrap();
         let code = *status.lock().unwrap();

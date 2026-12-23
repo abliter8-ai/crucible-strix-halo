@@ -548,6 +548,22 @@ impl Startup for NativeStartup {
         o.rope_word = kw_str(&call, "rope_word");
         o.lenient_fields = kw_bool_opt(&call, "lenient_fields").unwrap_or(o.lenient_fields);
         o.extend_tool_tails = kw_bool_opt(&call, "extend_tool_tails").unwrap_or(o.extend_tool_tails);
+        o.kittycart.dir = kw_str(&call, "kittycart_dir");
+        o.kittycart.overlays = match call.get("kittycart_overlay") {
+            Some(A::Tuple(items)) => items
+                .iter()
+                .filter_map(|item| match item {
+                    A::V(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        };
+        o.kittycart.feel = kw_str(&call, "kittycart_feel");
+        if let Some(mode) = kw_str(&call, "kittycart_mode") {
+            o.kittycart.mode = mode;
+        }
+        o.kittycart.receipt_jsonl = kw_str(&call, "kittycart_receipt_jsonl");
         let api_key = match kw_obj(&call, "api_key") {
             Some(NativeObj::KeyGate(k)) => Some(k.clone()),
             _ => None,
@@ -557,7 +573,9 @@ impl Startup for NativeStartup {
             _ => None,
         };
         let backend: Arc<dyn Backend> = Arc::new(BackendRef(backend));
-        Ok(NativeObj::Service(Arc::new(Service::new(backend, tokenizer, o, api_key, capture, Arc::new(StderrLog)))))
+        let svc = Service::try_new(backend, tokenizer, o, api_key, capture, Arc::new(StderrLog))
+            .map_err(|e| Raised::native("ValueError", e))?;
+        Ok(NativeObj::Service(Arc::new(svc)))
     }
     fn handler_for(&mut self, service: &NativeObj) -> R<NativeObj> {
         Ok(service.clone())

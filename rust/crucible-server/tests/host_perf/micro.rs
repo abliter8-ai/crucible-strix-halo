@@ -81,6 +81,7 @@ fn warm_text_frames_allocate_nothing() {
         client_request_id: None,
         log: Arc::new(Quiet),
         canary: false,
+        extra_headers: vec![],
     };
     out.reasoning(&mut wire, "\"é\n", Some(123)).unwrap();
     let before = ALLOCS.get();
@@ -149,6 +150,7 @@ fn codecs() {
         client_request_id: None,
         log: Arc::new(Quiet),
         canary: false,
+        extra_headers: vec![],
     };
     let mut out = CompletionResponse::new(&service, &request, &[], None).unwrap();
     measure("sse", 50000, || out.content(&mut wire, black_box(" a\n\"é"), Some(23)).unwrap());

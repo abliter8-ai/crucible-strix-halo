@@ -29,6 +29,9 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 [build-dependencies]
 cc = "1"
 
+[features]
+kittycart = []
+
 [dev-dependencies]
 crucible-ffi = { path = "../crucible-ffi" }
 proptest = "1"

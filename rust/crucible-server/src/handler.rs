@@ -109,6 +109,22 @@ pub fn trace_since(query: &str) -> Result<f64, ApiError> {
     Ok(value)
 }
 
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split(['&', ';']) {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k) == name {
+            let decoded = percent_decode(v);
+            if !decoded.trim().is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
 /// urllib.parse.unquote_plus as parse_qs applies it (+ is a space).
 fn percent_decode(text: &str) -> String {
     let bytes = text.replace('+', " ").into_bytes();
@@ -463,6 +479,53 @@ impl<'s> Handler<'s> {
             body.extend(health_counts(service));
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
+        if let Some(tid) = query_param(query, "thread_id") {
+            let _ = tid;
+        }
+        if path == "/console" || path == "/kittycart" {
+            return self.wire.send_html(200, crate::kittycart::CONSOLE_HTML);
+        }
+        if path == "/v1/cartridges" {
+            let body = match service.kittycart() {
+                Some(kc) => kc.info_json(),
+                None => Value::Dict(dict! {"enabled" => false, "cartridges" => ints(&[])}),
+            };
+            return self.wire.send_json(200, &body, &[]);
+        }
+        if path == "/v1/kittycart/capabilities" {
+            let body = match service.kittycart() {
+                Some(kc) => kc.capabilities_json(),
+                None => Value::Dict(dict! {"enabled" => false, "engine_id" => "crucible"}),
+            };
+            return self.wire.send_json(200, &body, &[]);
+        }
+        if path == "/v1/kittycart/maps" {
+            let body = match service.kittycart() {
+                Some(kc) => kc.maps_json(),
+                None => Value::Dict(dict! {"count" => 0i64, "maps" => ints(&[])}),
+            };
+            return self.wire.send_json(200, &body, &[]);
+        }
+        if path == "/v1/kittycart/receipts" {
+            let Some(kc) = service.kittycart() else {
+                return self.wire.send_json(200, &Value::List(vec![]), &[]);
+            };
+            let limit = match query_param(query, "limit") {
+                Some(raw) => raw.parse::<u32>().map_err(|_| {
+                    ApiError::param("limit must be a positive integer.", "limit")
+                })?,
+                None => 50,
+            };
+            let scope = query_param(query, "scope");
+            return self.wire.send_json(200, &kc.recent_receipts(limit, scope.as_deref()), &[]);
+        }
+        if let Some(raw_id) = path.strip_prefix("/v1/kittycart/receipts/") {
+            let rid = percent_decode(raw_id);
+            let Some(row) = service.kittycart().and_then(|kc| kc.get_receipt(&rid)) else {
+                return Err(ApiError::status(format!("receipt '{rid}' not found"), 404).into());
+            };
+            return self.wire.send_json(200, &row, &[]);
+        }
         if path != "/v1/models" {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         }
@@ -692,6 +755,7 @@ impl<'s> Handler<'s> {
 
     fn do_post(&mut self) -> Res<()> {
         self.wire.jobs.clear();
+        self.wire.extra_headers.clear();
         self.output = None;
         self.body_read = false;
         self.wire.last_write = monotonic();
@@ -770,16 +834,38 @@ impl<'s> Handler<'s> {
             "/apply-template" => return self.apply_template(),
             _ => {}
         }
-        let (kind, body, format_field, render_strict) = if let Some(adapter) = self.adapter.clone() {
-            self.api_body = self.read_body()?;
+        if let Some(raw_id) = route.strip_prefix("/v1/kittycart/export-regression/") {
+            let rid = percent_decode(raw_id);
+            let has_body = declared_length(self.req.headers.as_ref()).is_some_and(|n| n > 0);
+            let question = if has_body {
+                self.read_body()?
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            } else {
+                self.authorize()?;
+                self.body_read = true;
+                None
+            };
+            let Some(fixture) = service.kittycart().and_then(|kc| kc.export_regression(&rid, question.as_deref()))
+            else {
+                return Err(ApiError::status(format!("receipt '{rid}' not found"), 404).into());
+            };
+            return self.wire.send_json(200, &fixture, &[]);
+        }
+        let (kind, body, format_field, render_strict, kc_opts) = if let Some(adapter) = self.adapter.clone() {
+            let mut api_body = self.read_body()?;
+            let kc_opts = crate::kittycart::extract_request_opts(&mut api_body, &self.headers());
+            self.api_body = api_body;
             let mut body = adapter.chat_body(&self.api_body)?;
             adapter.strict_default(&mut body, service.structured(), service.call_form())?;
-            ("chat", body, Some(adapter.format_field()), adapter.render_strict())
+            ("chat", body, Some(adapter.format_field()), adapter.render_strict(), kc_opts)
         } else if route == "/v1/chat/completions" || route == "/v1/completions" {
             let kind = if route == "/v1/chat/completions" { "chat" } else { "completion" };
-            let raw = self.read_body()?;
+            let mut raw = self.read_body()?;
+            let kc_opts = crate::kittycart::extract_request_opts(&mut raw, &self.headers());
             let crid = self.client_request_id();
-            (kind, crate::lenient::request_body(service, raw, crid.as_deref())?, None, true)
+            (kind, crate::lenient::request_body(service, raw, crid.as_deref())?, None, true, kc_opts)
         } else {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         };
@@ -805,24 +891,175 @@ impl<'s> Handler<'s> {
         if let Some(adapter) = self.adapter.clone() {
             request = adapter.prompt_request(request, &self.api_body)?;
         }
+        let kc_started = std::time::Instant::now();
+        let kc_decision = if let Some(kc) = service.kittycart() {
+            let strict_req = kc_opts.strict || crate::kittycart::is_strict_chat_request(&request, &self.api_body);
+            let prompt_text = if request.kind == "chat" {
+                crate::kittycart::extract_user_prompt_text(&request.messages)
+            } else {
+                request.prompt.as_str().unwrap_or("").to_owned()
+            };
+            let dec = kc
+                .route(
+                    &prompt_text,
+                    kc_opts.mode.as_deref(),
+                    kc_opts.scope.as_deref(),
+                    strict_req,
+                    kc_opts.feel_intensity,
+                )
+                .map_err(|e| Fail::unexpected("RuntimeError", &e))?;
+            crate::kittycart::inject_context_into_request(&mut request, &dec.context_block);
+            if service.ablate_available() && !kc_opts.explicit_ablate {
+                request.ablate = dec.feel_active && !dec.feel_gated_off;
+            }
+            self.wire.extra_headers = dec.headers();
+            Some(dec)
+        } else {
+            None
+        };
         *admitted = service.admit_client(address)?;
-        let (request, prompt_ids, offsets) = service.plan(&request)?;
+        let kc_tenant_hex = kc_decision.as_ref().and_then(|d| d.tenant_hex.clone());
+        let (mut final_request, mut final_prompt_ids, offsets) = service.plan(&request)?;
+        let mut options = self.build_submit_options(&final_request, &final_prompt_ids, &offsets, kc_tenant_hex.as_deref())?;
+        let mut cap = service.think_cap(&final_request);
+        if cap.is_some() {
+            options.insert("log_turn".into(), Value::Bool(false));
+        }
+        if service.opt.extend_tool_tails && crate::tool_tail::running(service.tail_extensions.as_ref(), &final_prompt_ids)? {
+            let tails = service.tail_extensions.clone();
+            crate::tool_tail::wait(tails.as_ref(), &final_prompt_ids, service.log.as_ref(), &mut || self.idle())?;
+        }
+        let mut first_options = options.clone();
+        if let Some(c) = &cap {
+            first_options.insert("think_cap".into(), Value::Int(c.tokens));
+        }
+        let job = service
+            .backend
+            .submit_checked(&final_prompt_ids, &final_request, &first_options, &mut || self.wire.conn.client_gone())?;
+        self.wire.jobs.push(job);
+        let sink = self.adapter.as_ref().map(|a| a.sink(&final_request, &self.api_body));
+        let mut output = CompletionResponse::new(service, &final_request, &final_prompt_ids, sink)?;
+        output.adapted = adapted.clone();
+        let hold_for_guided = kc_decision.as_ref().is_some_and(|d| d.needs_guided_lookup)
+            && !final_request.stream
+            && final_request.kind == "chat";
+        output.hold_reply = hold_for_guided;
+        self.output = Some(output);
+        if final_request.constraint.is_none() {
+            let mut output = self.output.take().unwrap();
+            let r = output.headers(&mut self.wire);
+            self.output = Some(output);
+            r?;
+        }
+        *started = final_request.stream && self.output.as_ref().unwrap().headers_sent;
+        self.wire.last_write = monotonic();
+        let job = self.wire.jobs.last().unwrap().clone();
+        let first = self.wait_event(&job, true)?;
+        self.complete(&final_request, &final_prompt_ids, first, &options, cap.clone())?;
+
+        let mut guided_ids: Vec<String> = Vec::new();
+        if hold_for_guided {
+            let beat1_text = self
+                .output
+                .as_ref()
+                .and_then(|o| o.message.as_ref())
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let candidate_ids = crate::kittycart::parse_fetch_directive(&beat1_text);
+            let fetched_cards = if !candidate_ids.is_empty() {
+                if let (Some(kc), Some(dec)) = (service.kittycart(), kc_decision.as_ref()) {
+                    kc.fetch_cards(&candidate_ids, &dec.scope).unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if !fetched_cards.is_empty() {
+                guided_ids = candidate_ids;
+                for old in self.wire.jobs.drain(..) {
+                    old.cancel();
+                }
+                self.wire.extra_headers.push(("X-KittyCart-Guided-Lookup".into(), "true".into()));
+                self.wire.extra_headers.push(("X-KittyCart-Guided-Ids".into(), guided_ids.join(",")));
+                request.messages.push(Value::Dict(dict! {
+                    "role" => "assistant",
+                    "content" => beat1_text,
+                }));
+                request.messages.push(Value::Dict(dict! {
+                    "role" => "user",
+                    "content" => crate::kittycart::format_fetched_cards_block(&fetched_cards),
+                }));
+                let (req2, ids2, off2) = service.plan(&request)?;
+                let mut opts2 = self.build_submit_options(&req2, &ids2, &off2, kc_tenant_hex.as_deref())?;
+                let cap2 = service.think_cap(&req2);
+                if cap2.is_some() {
+                    opts2.insert("log_turn".into(), Value::Bool(false));
+                }
+                let mut first2 = opts2.clone();
+                if let Some(c) = &cap2 {
+                    first2.insert("think_cap".into(), Value::Int(c.tokens));
+                }
+                let job2 = service
+                    .backend
+                    .submit_checked(&ids2, &req2, &first2, &mut || self.wire.conn.client_gone())?;
+                self.wire.jobs.push(job2.clone());
+                let sink2 = self.adapter.as_ref().map(|a| a.sink(&req2, &self.api_body));
+                let mut out2 = CompletionResponse::new(service, &req2, &ids2, sink2)?;
+                out2.adapted = adapted;
+                self.output = Some(out2);
+                self.wire.last_write = monotonic();
+                let ev2 = self.wait_event(&job2, true)?;
+                self.complete(&req2, &ids2, ev2, &opts2, cap2.clone())?;
+                final_request = req2;
+                final_prompt_ids = ids2;
+                cap = cap2;
+            } else {
+                self.with_output(|o, w, _| o.flush_held(w).map(|_| ()))?;
+            }
+        }
+        let _ = &cap;
+        if let (Some(kc), Some(dec)) = (service.kittycart(), kc_decision.as_ref()) {
+            let comp_tokens = self.output.as_ref().map(|o| o.ids.len() as i64).unwrap_or(0);
+            let cached_tokens = self.output.as_ref().map(|o| o.cached_tokens).unwrap_or(0);
+            let _ = kc.record_completion(
+                dec,
+                final_prompt_ids.len() as i64,
+                cached_tokens,
+                comp_tokens,
+                kc_started.elapsed().as_secs_f64() * 1000.0,
+                &guided_ids,
+            );
+        }
+        *finished = Some((final_request, final_prompt_ids));
+        Ok(())
+    }
+
+    fn build_submit_options(
+        &self,
+        request: &Request,
+        prompt_ids: &[i64],
+        offsets: &[i64],
+        tenant_hex: Option<&str>,
+    ) -> Res<Dict> {
+        let service = self.service;
         let mut options = Dict::new();
         if let Some(crid) = self.client_request_id() {
             options.insert("client_request_id".into(), Value::Str(crid));
         }
-        let cap = service.think_cap(&request);
-        if cap.is_some() {
-            options.insert("log_turn".into(), Value::Bool(false));
-        }
         if !offsets.is_empty() {
-            options.insert("image_offsets".into(), ints(&offsets));
+            options.insert("image_offsets".into(), ints(offsets));
         }
-        service.phase_options(&request, &mut options);
+        if let Some(hex) = tenant_hex.filter(|s| !s.is_empty()) {
+            options.insert("tenant".into(), Value::str(hex));
+        }
+        service.phase_options(request, &mut options);
         if service.tokenizer.has("cache_prefix_tokens") {
-            let prefix = service.tokenizer.cache_prefix_tokens(&request, &prompt_ids)?;
+            let prefix = service.tokenizer.cache_prefix_tokens(request, prompt_ids)?;
             let shared = if service.tokenizer.has("shared_prefix_tokens") {
-                service.tokenizer.shared_prefix_tokens(&request, &prompt_ids)?
+                service.tokenizer.shared_prefix_tokens(request, prompt_ids)?
             } else {
                 Value::Int(0)
             };
@@ -831,41 +1068,13 @@ impl<'s> Handler<'s> {
                 options.insert("shared_prefix_tokens".into(), shared.clone());
             }
             if service.tokenizer.has("prefix_marks") {
-                let marks = service.tokenizer.prefix_marks(&request, &prompt_ids, &shared)?;
+                let marks = service.tokenizer.prefix_marks(request, prompt_ids, &shared)?;
                 if marks.truthy() {
                     options.insert("prefix_marks".into(), marks);
                 }
             }
         }
-        if service.opt.extend_tool_tails && crate::tool_tail::running(service.tail_extensions.as_ref(), &prompt_ids)? {
-            let tails = service.tail_extensions.clone();
-            crate::tool_tail::wait(tails.as_ref(), &prompt_ids, service.log.as_ref(), &mut || self.idle())?;
-        }
-        let mut first_options = options.clone();
-        if let Some(c) = &cap {
-            first_options.insert("think_cap".into(), Value::Int(c.tokens));
-        }
-        let job = service
-            .backend
-            .submit_checked(&prompt_ids, &request, &first_options, &mut || self.wire.conn.client_gone())?;
-        self.wire.jobs.push(job);
-        let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
-        let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
-        output.adapted = adapted;
-        self.output = Some(output);
-        if request.constraint.is_none() {
-            let mut output = self.output.take().unwrap();
-            let r = output.headers(&mut self.wire);
-            self.output = Some(output);
-            r?;
-        }
-        *started = request.stream && self.output.as_ref().unwrap().headers_sent;
-        self.wire.last_write = monotonic();
-        let job = self.wire.jobs.last().unwrap().clone();
-        let first = self.wait_event(&job, true)?;
-        self.complete(&request, &prompt_ids, first, &options, cap)?;
-        *finished = Some((request, prompt_ids));
-        Ok(())
+        Ok(options)
     }
 
     fn with_output<T>(&mut self, f: impl FnOnce(&mut CompletionResponse, &mut Wire, &Service) -> Res<T>) -> Res<T> {

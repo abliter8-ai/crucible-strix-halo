@@ -895,6 +895,7 @@ pub struct SubmitOptions {
     pub client_request_id: Option<Value>,
     pub constraint_from: Option<Value>,
     pub prefix_marks: Option<Value>,
+    pub tenant: Option<String>,
     /// Unset uses the family default. An explicit null means the tokenizer has no single-token marker.
     pub think_end_id: Option<Option<i64>>,
     pub tool_start_id: Option<Option<i64>>,
@@ -929,6 +930,7 @@ impl SubmitOptions {
             client_request_id: some("client_request_id"),
             constraint_from: some("constraint_from"),
             prefix_marks: some("prefix_marks"),
+            tenant: some("tenant").and_then(|v| v.as_str().map(str::to_string)).filter(|s| !s.is_empty()),
             think_end_id: options.get("think_end_id").map(|v| int_of(Some(v))),
             tool_start_id: options.get("tool_start_id").map(|v| int_of(Some(v))),
             tool_end_id: options.get("tool_end_id").map(|v| int_of(Some(v))),
@@ -1221,6 +1223,9 @@ pub fn build_job(
     }
     if let Some(shared_prefix) = options.shared_prefix_tokens.as_ref().filter(|v| v.truthy()) {
         policy.insert("shared_prefix_tokens".into(), shared_prefix.clone());
+    }
+    if let Some(tenant) = options.tenant.as_deref().filter(|t| !t.is_empty()) {
+        policy.insert("tenant".into(), Value::str(tenant));
     }
     if config.draft_detail && speculates {
         policy.insert("draft_detail".into(), Value::Int(1));

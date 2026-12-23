@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kittyCart v2 — Runtime Inspector &amp; Replay Console</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --panel-alt: #181e2c;
+    --border: #252e42;
+    --text: #e6ecf5;
+    --muted: #8b98b1;
+    --accent: #e63946;
+    --ok: #2ec4b6;
+    --warn: #f4a261;
+    --info: #5aa9e6;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; line-height: 1.45; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select, textarea, button { background: var(--panel-alt); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font-family: inherit; font-size: 12px; }
+  button { cursor: pointer; font-weight: 600; transition: border-color 0.15s, background 0.15s; }
+  button:hover { border-color: var(--info); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.ok { background: #1d6f67; border-color: var(--ok); color: #fff; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-family: var(--mono); background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted); }
+  .badge.ok { color: var(--ok); border-color: rgba(46,196,182,0.4); }
+  .badge.warn { color: var(--warn); border-color: rgba(244,162,97,0.4); }
+  .badge.info { color: var(--info); border-color: rgba(90,169,230,0.4); }
+  .badge.accent { color: #ff7b86; border-color: rgba(230,57,70,0.45); }
+  main { padding: 14px 18px; display: flex; flex-direction: column; gap: 14px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .kpi .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  .kpi .val { font-size: 20px; font-weight: 700; font-family: var(--mono); margin-top: 3px; }
+  .grid2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; }
+  @media (max-width: 1080px) { .grid2 { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }
+  .card-head { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; background: rgba(255,255,255,0.015); }
+  .card-body { padding: 12px 14px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--panel-alt); }
+  tbody tr.selected { background: rgba(90,169,230,0.12); }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); }
+  .detail-kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-bottom: 12px; }
+  .detail-box { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; }
+  .detail-box .k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+  .detail-box .v { font-family: var(--mono); font-size: 12px; margin-top: 2px; word-break: break-word; }
+  pre { background: #070a0f; border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow: auto; font-family: var(--mono); font-size: 11.5px; margin: 6px 0; white-space: pre-wrap; word-break: break-word; }
+  .replay-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+  @media (max-width: 900px) { .replay-cols { grid-template-columns: 1fr; } }
+  .dropzone { border: 1px dashed var(--border); border-radius: 6px; padding: 6px 10px; color: var(--muted); font-size: 11.5px; }
+  .dropzone.active { border-color: var(--ok); color: var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot"></span>
+    <span>kittyCart v2 Console</span>
+    <span id="capBadges" class="badge">disconnected</span>
+  </div>
+  <div class="controls">
+    <input id="baseUrl" type="text" size="26" placeholder="http://127.0.0.1:8090" title="Server Base URL">
+    <input id="scopeFilter" type="text" size="14" placeholder="scope (all/public/project:...)" title="Receipt Scope Filter">
+    <select id="modeFilter">
+      <option value="">All modes</option>
+      <option value="hybrid-map">hybrid-map</option>
+      <option value="hybrid-map+t3">hybrid-map+t3</option>
+      <option value="text">text</option>
+      <option value="full-kv">full-kv</option>
+      <option value="stock">stock</option>
+    </select>
+    <button id="refreshBtn" class="primary">Refresh</button>
+    <label class="badge" style="cursor:pointer;">
+      <input id="autoPoll" type="checkbox" style="vertical-align:middle;margin-right:4px;">Auto (3s)
+    </label>
+    <label class="dropzone" id="dropZone" title="Drop or select a local receipts.jsonl file">
+      Load JSONL <input id="jsonlInput" type="file" accept=".jsonl,.json,.log" style="display:none">
+    </label>
+  </div>
+</header>
+
+<main>
+  <section class="kpis">
+    <div class="kpi"><div class="label">Receipts</div><div class="val" id="kTotal">0</div></div>
+    <div class="kpi"><div class="label">Map / Hit Rate</div><div class="val" id="kHitRate">0%</div></div>
+    <div class="kpi"><div class="label">2-Beat FETCH:</div><div class="val" id="kGuided">0</div></div>
+    <div class="kpi"><div class="label">Feel Active / Gated</div><div class="val" id="kFeel">0 / 0</div></div>
+    <div class="kpi"><div class="label">Median NVMe I/O</div><div class="val" id="kNvme">0 us</div></div>
+    <div class="kpi"><div class="label">Prefix Cache Reuse</div><div class="val" id="kCached">0%</div></div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <div class="card-head">
+        <span>Receipt Stream &amp; Trace Audit</span>
+        <span class="muted mono" id="streamStatus">ready</span>
+      </div>
+      <div class="card-body" style="max-height: 410px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Receipt</th>
+              <th>Mode</th>
+              <th>Scope / Tenant</th>
+              <th>Map</th>
+              <th>Delivered</th>
+              <th>NVMe</th>
+              <th>Cached / Prefill</th>
+              <th>Time</th>
+            </tr>
+          </thead>
+          <tbody id="receiptRows"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span>Selected Receipt &amp; 1-Click Regression Export</span>
+        <div>
+          <button id="prefillReplayBtn" disabled>Send to Replay</button>
+          <button id="exportBtn" class="ok" disabled>Export Regression JSON</button>
+        </div>
+      </div>
+      <div class="card-body" id="detailPane" style="max-height: 410px;">
+        <div class="muted">Select a receipt row to inspect delivered cards, rejected candidates, filter reasons, tenant isolation, and timings.</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <div class="card-head">
+        <span>Subsystem Map &amp; Card Coverage</span>
+        <span class="badge info" id="cartSummary">0 cartridges</span>
+      </div>
+      <div class="card-body" style="max-height: 300px;">
+        <table>
+          <thead>
+            <tr><th>Map / Card</th><th>Count</th><th>Role</th><th>Signals</th></tr>
+          </thead>
+          <tbody id="coverageRows"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span>Live Side-by-Side Replay &amp; Scope Isolation Tester</span>
+        <button id="runReplayBtn" class="primary">Run Side-by-Side Replay</button>
+      </div>
+      <div class="card-body">
+        <div class="controls" style="margin-bottom:8px;">
+          <input id="replayModel" type="text" size="22" placeholder="model id (optional / auto)">
+          <select id="armAMode">
+            <option value="stock">Arm A: stock</option>
+            <option value="text">Arm A: text</option>
+            <option value="hybrid-map">Arm A: hybrid-map</option>
+          </select>
+          <input id="armAScope" type="text" size="12" value="public" placeholder="Arm A scope">
+          <select id="armBMode">
+            <option value="hybrid-map" selected>Arm B: hybrid-map</option>
+            <option value="hybrid-map+t3">Arm B: hybrid-map+t3</option>
+            <option value="text">Arm B: text</option>
+            <option value="auto">Arm B: auto</option>
+          </select>
+          <input id="armBScope" type="text" size="12" value="public" placeholder="Arm B scope">
+        </div>
+        <textarea id="replayPrompt" rows="2" style="width:100%;" placeholder="Enter a technical prompt or click 'Send to Replay' on any receipt..."></textarea>
+        <div class="replay-cols">
+          <div>
+            <div class="badge" id="armABadges">Arm A idle</div>
+            <pre id="armAOut">Ready.</pre>
+          </div>
+          <div>
+            <div class="badge" id="armBBadges">Arm B idle</div>
+            <pre id="armBOut">Ready.</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let allReceipts = [];
+  let selectedReceipt = null;
+  let pollTimer = null;
+
+  function esc(v) {
+    return String(v ?? "").replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+    }[ch]));
+  }
+
+  function inferBaseUrl() {
+    if (window.location && window.location.protocol && window.location.protocol.startsWith("http")) {
+      return window.location.origin;
+    }
+    return "http://127.0.0.1:8090";
+  }
+
+  $("baseUrl").value = inferBaseUrl();
+
+  function getBase() {
+    return ($("baseUrl").value || "").trim().replace(/\/+$/, "");
+  }
+
+  function median(arr) {
+    if (!arr.length) return 0;
+    const s = [...arr].sort((a, b) => a - b);
+    const m = Math.floor(s.length / 2);
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  }
+
+  function buildRegressionFixture(rcpt, questionText) {
+    return {
+      schema: "kittycart-regression-v1",
+      id: "REG-" + rcpt.receipt_id,
+      bucket: "console_export",
+      scope: rcpt.scope || "public",
+      mode: rcpt.effective_mode || rcpt.mode || "hybrid-map",
+      expected_map: rcpt.map_id || null,
+      expected_cards: rcpt.delivered_cards || [],
+      forbidden_bleed: [],
+      question: questionText || ("Regression case exported from receipt " + rcpt.receipt_id + " (" + (rcpt.map_id || (rcpt.delivered_cards || []).join(",")) + ")"),
+      source_receipt: rcpt
+    };
+  }
+
+  function filteredReceipts() {
+    const modeQ = $("modeFilter").value;
+    const scopeQ = ($("scopeFilter").value || "").trim().toLowerCase();
+    return allReceipts.filter((r) => {
+      if (modeQ && r.mode !== modeQ && r.effective_mode !== modeQ) return false;
+      if (scopeQ && scopeQ !== "all" && (r.scope || "public").toLowerCase() !== scopeQ) return false;
+      return true;
+    });
+  }
+
+  function render() {
+    const rows = filteredReceipts();
+    $("kTotal").textContent = String(rows.length);
+    const hits = rows.filter((r) => (r.delivered_cards || []).length > 0 || r.map_id).length;
+    $("kHitRate").textContent = rows.length ? Math.round((hits * 100) / rows.length) + "%" : "0%";
+    $("kGuided").textContent = String(rows.filter((r) => r.guided_lookup_used).length);
+    const fAct = rows.filter((r) => r.feel_active).length;
+    const fGate = rows.filter((r) => r.feel_gated_off).length;
+    $("kFeel").textContent = fAct + " / " + fGate;
+    const nvmeMed = median(rows.map((r) => Number(r.nvme_read_us || 0)));
+    $("kNvme").textContent = nvmeMed.toFixed(1) + " us";
+    const sumPrefill = rows.reduce((a, r) => a + Number(r.prefill_tokens || 0), 0);
+    const sumCached = rows.reduce((a, r) => a + Number(r.prefix_cached_tokens || 0), 0);
+    $("kCached").textContent = sumPrefill > 0 ? Math.round((sumCached * 100) / sumPrefill) + "%" : "0%";
+
+    const tbody = $("receiptRows");
+    tbody.innerHTML = rows.map((r) => {
+      const sel = selectedReceipt && selectedReceipt.receipt_id === r.receipt_id ? "selected" : "";
+      const cards = (r.delivered_cards || []).join(", ") || "none";
+      const cacheStr = (r.prefix_cached_tokens || 0) + "/" + (r.prefill_tokens || 0);
+      const tStr = Number(r.total_ms || 0).toFixed(0) + "ms";
+      const scBadge = r.scope && r.scope !== "public" ? "warn" : "info";
+      return `<tr class="${sel}" data-rid="${esc(r.receipt_id)}">
+        <td class="mono">${esc(r.receipt_id)}</td>
+        <td><span class="badge">${esc(r.effective_mode || r.mode)}</span></td>
+        <td><span class="badge ${scBadge}">${esc(r.scope || "public")}</span></td>
+        <td class="mono">${esc(r.map_id || "none")}</td>
+        <td class="mono">${esc(cards)}</td>
+        <td class="mono">${Number(r.nvme_read_us || 0).toFixed(0)}us</td>
+        <td class="mono">${esc(cacheStr)}</td>
+        <td class="mono">${esc(tStr)}</td>
+      </tr>`;
+    }).join("");
+
+    tbody.querySelectorAll("tr").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        const rid = tr.getAttribute("data-rid");
+        selectedReceipt = rows.find((x) => x.receipt_id === rid) || null;
+        render();
+        renderDetail();
+      });
+    });
+
+    const mapCounts = new Map();
+    const cardCounts = new Map();
+    for (const r of rows) {
+      if (r.map_id) mapCounts.set(r.map_id, (mapCounts.get(r.map_id) || 0) + 1);
+      for (const c of (r.delivered_cards || [])) {
+        cardCounts.set(c, (cardCounts.get(c) || 0) + 1);
+      }
+    }
+    const cov = [];
+    for (const [k, v] of [...mapCounts.entries()].sort((a, b) => b[1] - a[1])) {
+      cov.push({ id: k, count: v, role: "Type 2 Map", note: "Position-0 anchor" });
+    }
+    for (const [k, v] of [...cardCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 30)) {
+      cov.push({ id: k, count: v, role: "Type 1 Card", note: v >= 4 ? "Hot / Promotion candidate" : "On-demand" });
+    }
+    $("coverageRows").innerHTML = cov.map((c) => `<tr>
+      <td class="mono">${esc(c.id)}</td>
+      <td class="mono">${c.count}</td>
+      <td><span class="badge">${esc(c.role)}</span></td>
+      <td class="muted">${esc(c.note)}</td>
+    </tr>`).join("");
+  }
+
+  function renderDetail() {
+    const pane = $("detailPane");
+    if (!selectedReceipt) {
+      $("exportBtn").disabled = true;
+      $("prefillReplayBtn").disabled = true;
+      pane.innerHTML = `<div class="muted">Select a receipt row to inspect details.</div>`;
+      return;
+    }
+    $("exportBtn").disabled = false;
+    $("prefillReplayBtn").disabled = false;
+    const r = selectedReceipt;
+    const rej = (r.rejected_alternatives || []).map((x) =>
+      `<tr><td class="mono">${esc(x.id)}</td><td>${esc(x.cartridge)}</td><td class="mono">${Number(x.score || 0).toFixed(2)}</td><td><span class="badge warn">${esc(x.reason)}</span></td></tr>`
+    ).join("") || `<tr><td colspan="4" class="muted">None</td></tr>`;
+    pane.innerHTML = `
+      <div class="detail-kv">
+        <div class="detail-box"><div class="k">Receipt ID</div><div class="v">${esc(r.receipt_id)}</div></div>
+        <div class="detail-box"><div class="k">Engine / Position</div><div class="v">${esc(r.engine_id || "-")} (${esc(r.capabilities_mode || "-")})</div></div>
+        <div class="detail-box"><div class="k">Scope / Tenant Key</div><div class="v">${esc(r.scope)} / ${esc(r.tenant_key || "public")}</div></div>
+        <div class="detail-box"><div class="k">Mode / Route</div><div class="v">${esc(r.effective_mode || r.mode)} / ${esc(r.route_mode)}</div></div>
+        <div class="detail-box"><div class="k">Scope Filtered</div><div class="v">${Number(r.scope_filtered_count || 0)} blocked (${Number(r.private_overlay_hits || 0)} private delivered)</div></div>
+        <div class="detail-box"><div class="k">Feel / Tier</div><div class="v">${r.feel_active ? "ACTIVE (" + esc(r.feel_tier) + ")" : (r.feel_gated_off ? "GATED OFF (0.0x)" : "off")}</div></div>
+      </div>
+      <div><strong>Delivered Cards:</strong> <span class="mono">${esc((r.delivered_cards || []).join(", ") || "none")}</span></div>
+      <div style="margin-top:4px;"><strong>Filter Reasons:</strong> <span class="mono">${esc((r.filter_reasons || []).join(", ") || "none")}</span></div>
+      <div style="margin-top:8px;"><strong>Rejected Alternatives (Cross-scope IDs omitted):</strong></div>
+      <table>
+        <thead><tr><th>Card</th><th>Cartridge</th><th>Score</th><th>Reason</th></tr></thead>
+        <tbody>${rej}</tbody>
+      </table>
+      <div style="margin-top:8px;"><strong>Raw Receipt JSON:</strong></div>
+      <pre>${esc(JSON.stringify(r, null, 2))}</pre>
+    `;
+  }
+
+  async function refreshFromServer() {
+    const base = getBase();
+    if (!base) return;
+    $("streamStatus").textContent = "loading...";
+    try {
+      const sc = ($("scopeFilter").value || "").trim();
+      const qs = sc ? ("?limit=200&scope=" + encodeURIComponent(sc)) : "?limit=200";
+      const [rcptResp, infoResp, capResp] = await Promise.all([
+        fetch(base + "/v1/kittycart/receipts" + qs),
+        fetch(base + "/v1/cartridges").catch(() => null),
+        fetch(base + "/v1/kittycart/capabilities").catch(() => null)
+      ]);
+      if (rcptResp.ok) {
+        allReceipts = await rcptResp.json();
+        render();
+      }
+      let badgeParts = ["connected"];
+      if (capResp && capResp.ok) {
+        const caps = await capResp.json();
+        const c = caps.capabilities || {};
+        badgeParts = [c.engine_id || "proxy", c.position_mode || "single_prefix_only", "overlays:" + (caps.mounted_private_overlays || 0)];
+      } else if (infoResp && infoResp.ok) {
+        const info = await infoResp.json();
+        badgeParts = ["mounted:" + ((info.active_cartridges || []).length)];
+      }
+      $("capBadges").textContent = badgeParts.join(" · ");
+      $("capBadges").className = "badge ok";
+      if (infoResp && infoResp.ok) {
+        const info = await infoResp.json();
+        const ac = info.active_cartridges || [];
+        $("cartSummary").textContent = ac.length + " packs (" + ac.reduce((s, x) => s + (x.records || 0), 0) + " records)";
+      }
+      $("streamStatus").textContent = "synced " + new Date().toLocaleTimeString();
+    } catch (e) {
+      $("capBadges").textContent = "offline / error";
+      $("capBadges").className = "badge warn";
+      $("streamStatus").textContent = String(e.message || e);
+    }
+  }
+
+  async function callReplayArm(mode, scope, prompt, modelOverride) {
+    const base = getBase();
+    let model = modelOverride;
+    if (!model) {
+      const mr = await fetch(base + "/v1/models");
+      const md = await mr.json();
+      model = (md.data && md.data[0] && md.data[0].id) || "default";
+    }
+    const t0 = performance.now();
+    const resp = await fetch(base + "/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-KittyCart-Mode": mode,
+        "X-KittyCart-Scope": scope || "public"
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: prompt }],
+        temperature: 0,
+        max_tokens: 384,
+        enable_thinking: false
+      })
+    });
+    const ms = (performance.now() - t0).toFixed(0);
+    const data = await resp.json();
+    const content = (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || JSON.stringify(data);
+    const usage = data.usage || {};
+    const cached = (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0;
+    const hdrSummary = [
+      mode,
+      "scope=" + (scope || "public"),
+      "map=" + (resp.headers.get("x-kittycart-map") || "none"),
+      "hits=" + (resp.headers.get("x-kittycart-hits") || "none"),
+      "cached=" + cached + "/" + (usage.prompt_tokens || 0),
+      ms + "ms"
+    ].join(" | ");
+    return { hdrSummary, content };
+  }
+
+  $("refreshBtn").addEventListener("click", refreshFromServer);
+  $("modeFilter").addEventListener("change", render);
+  $("scopeFilter").addEventListener("change", refreshFromServer);
+
+  $("autoPoll").addEventListener("change", (ev) => {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (ev.target.checked) {
+      refreshFromServer();
+      pollTimer = setInterval(refreshFromServer, 3000);
+    }
+  });
+
+  $("jsonlInput").addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const txt = await file.text();
+    allReceipts = txt.split(/\r?\n/).filter((ln) => ln.trim()).map((ln) => JSON.parse(ln)).reverse();
+    $("capBadges").textContent = "file: " + file.name;
+    $("capBadges").className = "badge info";
+    render();
+  });
+
+  $("exportBtn").addEventListener("click", () => {
+    if (!selectedReceipt) return;
+    const fix = buildRegressionFixture(selectedReceipt, $("replayPrompt").value.trim());
+    const blob = new Blob([JSON.stringify(fix, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = selectedReceipt.receipt_id + "_regression.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  $("prefillReplayBtn").addEventListener("click", () => {
+    if (!selectedReceipt) return;
+    if (selectedReceipt.scope) $("armBScope").value = selectedReceipt.scope;
+    $("replayPrompt").focus();
+  });
+
+  $("runReplayBtn").addEventListener("click", async () => {
+    const prompt = $("replayPrompt").value.trim();
+    if (!prompt) return;
+    const model = $("replayModel").value.trim();
+    $("armAOut").textContent = "Running...";
+    $("armBOut").textContent = "Running...";
+    try {
+      const [a, b] = await Promise.all([
+        callReplayArm($("armAMode").value, $("armAScope").value.trim(), prompt, model),
+        callReplayArm($("armBMode").value, $("armBScope").value.trim(), prompt, model)
+      ]);
+      $("armABadges").textContent = a.hdrSummary;
+      $("armAOut").textContent = a.content;
+      $("armBBadges").textContent = b.hdrSummary;
+      $("armBOut").textContent = b.content;
+      refreshFromServer();
+    } catch (e) {
+      $("armAOut").textContent = "Replay error: " + e;
+      $("armBOut").textContent = "Replay error: " + e;
+    }
+  });
+
+  refreshFromServer();
+})();
+</script>
+</body>
+</html>

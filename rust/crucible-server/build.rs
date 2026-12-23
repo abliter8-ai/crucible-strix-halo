@@ -36,4 +36,21 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib={library}");
         }
     }
+
+    println!("cargo:rerun-if-env-changed=KITTYCART_FFI_DIR");
+    if std::env::var_os("CARGO_FEATURE_KITTYCART").is_some() {
+        let dir = std::env::var("KITTYCART_FFI_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| {
+            panic!("CARGO_FEATURE_KITTYCART requires KITTYCART_FFI_DIR pointing to directory containing libkittycart_ffi.a");
+        });
+        let lib_path = Path::new(&dir).join("libkittycart_ffi.a");
+        if !lib_path.is_file() {
+            panic!("Missing {} required by --features kittycart", lib_path.display());
+        }
+        println!("cargo:rustc-link-search=native={dir}");
+        println!("cargo:rustc-link-lib=static=kittycart_ffi");
+        #[cfg(target_os = "linux")]
+        for sys in ["pthread", "dl", "m"] {
+            println!("cargo:rustc-link-lib=dylib={sys}");
+        }
+    }
 }

@@ -71,6 +71,7 @@ fn send(svc: &Service, path: &str, body: &str, abort_after: Option<usize>) -> Ex
         client_request_id: None,
         log: svc.log.clone(),
         canary: false,
+        extra_headers: vec![],
     };
     let mut handler = Handler::new(svc, wire, req);
     handler.dispatch_raising().unwrap();

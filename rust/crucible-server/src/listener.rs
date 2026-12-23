@@ -387,6 +387,7 @@ impl Server {
                 client_request_id: None,
                 log: self.service.log.clone(),
                 canary: self.service.canary_header,
+                extra_headers: vec![],
             };
             let declared_len = crate::handler::declared_length(incoming.headers.as_ref());
             let is_post = incoming.command == "POST";

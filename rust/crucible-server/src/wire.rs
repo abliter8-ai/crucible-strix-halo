@@ -18,6 +18,8 @@ pub struct Wire {
     pub log: Arc<dyn Log>,
     /// Test seam: add the canary header to every reply.
     pub canary: bool,
+    /// Per-request headers emitted once in `end_headers()` (e.g. `X-KittyCart-*`).
+    pub extra_headers: Vec<(String, String)>,
 }
 
 pub const CANARY_HEADER: &str = "X-Crucible-Rust";
@@ -39,11 +41,28 @@ impl Wire {
     }
 
     pub fn end_headers(&mut self) -> Res<()> {
+        for (name, value) in &self.extra_headers {
+            self.conn.send_header(name, value);
+        }
         self.conn.end_headers()
     }
 
     pub fn write(&mut self, data: &[u8]) -> Res<()> {
         self.conn.write(data)
+    }
+
+    /// Emit a UTF-8 HTML document with status code and Connection: close.
+    pub fn send_html(&mut self, status: u16, html: &str) -> Res<()> {
+        let bytes = html.as_bytes();
+        self.send_response(status);
+        self.send_header("Content-Type", "text/html; charset=utf-8");
+        self.send_header("Cache-Control", "no-cache");
+        self.send_header("Content-Length", &bytes.len().to_string());
+        self.send_header("Connection", "close");
+        self.end_headers()?;
+        self.write(bytes)?;
+        self.close_connection = true;
+        Ok(())
     }
 
     /// Handler.send_json

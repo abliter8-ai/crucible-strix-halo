@@ -1174,6 +1174,23 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             _ => unreachable!("argparse enforces choices"),
         }
     }
+    let kittycart_overlays = match args.get("kittycart_overlay") {
+        Arg::List(l) => l.clone(),
+        _ => vec![],
+    };
+    let kittycart = crate::kittycart::KittyCartConfig {
+        dir: args.str("kittycart_dir"),
+        overlays: kittycart_overlays,
+        feel: args.str("kittycart_feel"),
+        mode: args.str("kittycart_mode").unwrap_or_else(|| crate::kittycart::DEFAULT_MODE.to_owned()),
+        receipt_jsonl: args.str("kittycart_receipt_jsonl"),
+    };
+    if kittycart.feel.is_some() && !kittycart.is_enabled() {
+        return Err(m.error("--kittycart-feel requires --kittycart-dir or --kittycart-overlay"));
+    }
+    if kittycart.is_enabled() && !cfg!(feature = "kittycart") {
+        return Err(m.error("kittyCart flags were passed, but this binary was built without --features kittycart"));
+    }
     // REPORT C #8: the first SIGTERM or SIGINT starts the stop; later ones are ignored.
     let old_handlers = m.s.install_stop().map_err(Flow::Raise)?;
     let mut capture = None;
@@ -1269,6 +1286,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         api_key_file,
         open_in_container,
         no_update_check: args.flag("no_update_check"),
+        kittycart,
     };
     let mut held = Held { backend: None, server: None, watchdog: None, exit_code: 0 };
     let result = serve(m, &plan, &defaults, vision, capture.clone(), api_gate, &notifier, &mut held);
@@ -1386,6 +1404,7 @@ struct Plan {
     api_key_file: Option<String>,
     open_in_container: bool,
     no_update_check: bool,
+    kittycart: crate::kittycart::KittyCartConfig,
 }
 
 struct Held<O> {
@@ -1512,6 +1531,19 @@ fn serve<S: Startup>(
         .kw("extend_tool_tails", A::bool(p.extend_tool_tails));
     if !p.model_aliases.is_empty() {
         call = call.kw("model_aliases", A::strs(&p.model_aliases));
+    }
+    if let Some(ref d) = p.kittycart.dir {
+        call = call.kw("kittycart_dir", A::str(d));
+    }
+    if !p.kittycart.overlays.is_empty() {
+        call = call.kw("kittycart_overlay", A::strs(&p.kittycart.overlays));
+    }
+    if let Some(ref f) = p.kittycart.feel {
+        call = call.kw("kittycart_feel", A::str(f));
+    }
+    call = call.kw("kittycart_mode", A::str(&p.kittycart.mode));
+    if let Some(ref r) = p.kittycart.receipt_jsonl {
+        call = call.kw("kittycart_receipt_jsonl", A::str(r));
     }
     let service = s.service(call)?;
     let handler = s.handler_for(&service)?;

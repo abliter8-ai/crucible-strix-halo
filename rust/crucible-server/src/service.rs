@@ -73,6 +73,7 @@ pub struct ServiceOptions {
     pub rope_word: Option<String>,
     pub lenient_fields: bool,
     pub extend_tool_tails: bool,
+    pub kittycart: crate::kittycart::KittyCartConfig,
 }
 
 impl Default for ServiceOptions {
@@ -99,6 +100,7 @@ impl Default for ServiceOptions {
             rope_word: None,
             lenient_fields: true,
             extend_tool_tails: false,
+            kittycart: crate::kittycart::KittyCartConfig::default(),
         }
     }
 }
@@ -120,6 +122,7 @@ pub struct Service {
     pub tail_extensions: Arc<dyn crate::tool_tail::TailPending>,
     /// The adapter mode of the test seam: a reply header that proves the Rust server answered.
     pub canary_header: bool,
+    pub kittycart: Option<Arc<crate::kittycart::KittyCartHandle>>,
 }
 
 /// The Python type name of a failure, for the lines that name only the type.
@@ -143,12 +146,28 @@ impl Service {
         capture: Option<Arc<dyn Capture>>,
         log: Arc<dyn Log>,
     ) -> Service {
+        Self::try_new(backend, tokenizer, opt, api_key, capture, log).expect("Service::new")
+    }
+
+    pub fn try_new(
+        backend: Arc<dyn Backend>,
+        tokenizer: Arc<dyn Tokenizer>,
+        opt: ServiceOptions,
+        api_key: Option<Arc<dyn KeyGate>>,
+        capture: Option<Arc<dyn Capture>>,
+        log: Arc<dyn Log>,
+    ) -> Result<Service, String> {
         let ablated_names = crate::ablation::ablated_names(&opt.model, &opt.model_name);
         let looped_names = crate::looped::looped_names(&opt.model, &opt.model_name);
         let default_thinking = AtomicBool::new(opt.default_thinking);
         let sampling_limits = backend.sampling_limits();
         let canon = crate::canon::verified(&sampling_limits, backend.as_ref(), tokenizer.as_ref());
-        Service {
+        let kittycart = if opt.kittycart.is_enabled() {
+            Some(Arc::new(crate::kittycart::KittyCartHandle::open(&opt.kittycart)?))
+        } else {
+            None
+        };
+        Ok(Service {
             backend,
             tokenizer,
             opt,
@@ -163,7 +182,12 @@ impl Service {
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
             canary_header: false,
-        }
+            kittycart,
+        })
+    }
+
+    pub fn kittycart(&self) -> Option<&crate::kittycart::KittyCartHandle> {
+        self.kittycart.as_deref()
     }
 
     /// Service.validate_event: check one engine event (ids: the output IDs so far). A continuation job starts at output

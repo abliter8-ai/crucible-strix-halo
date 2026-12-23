@@ -90,6 +90,9 @@ pub struct CompletionResponse {
     pub flavor: Flavor,
     pub stream_tool_calls: bool,
     pub whole: bool,
+    pub hold_reply: bool,
+    pub held_reply: Option<Value>,
+    pub cached_tokens: i64,
 }
 
 const ADAPTED_HEADER: &str = "X-Crucible-Adapted";
@@ -215,6 +218,9 @@ impl CompletionResponse {
             flavor,
             stream_tool_calls: stream_calls,
             whole,
+            hold_reply: false,
+            held_reply: None,
+            cached_tokens: 0,
         })
     }
 
@@ -252,6 +258,15 @@ impl CompletionResponse {
         };
         let header = self.adapted.take().map(|value| (ADAPTED_HEADER.into(), value));
         wire.send_json(200, &reply, header.as_slice())
+    }
+
+    pub fn flush_held(&mut self, wire: &mut Wire) -> Res<bool> {
+        let Some(reply) = self.held_reply.take() else {
+            return Ok(false);
+        };
+        let header = self.adapted.take().map(|value| (ADAPTED_HEADER.into(), value));
+        wire.send_json(200, &reply, header.as_slice())?;
+        Ok(true)
     }
 
     /// Send the stream's HTTP 200 headers (at admission).
@@ -574,7 +589,7 @@ impl CompletionResponse {
             }
         }
         self.message = Some(message.clone());
-        if self.request.kind == "chat" && service.tokenizer.has("remember_output") {
+        if self.request.kind == "chat" && !self.hold_reply && service.tokenizer.has("remember_output") {
             service.tokenizer.remember_output(&self.ids, &message)?;
         }
         let n = self.ids.len() as i64;
@@ -614,6 +629,7 @@ impl CompletionResponse {
             if !(0..=self.prompt_count).contains(c) {
                 return Err(ApiError::status("The engine returned an invalid cache count.", 500).into());
             }
+            self.cached_tokens = *c;
             usage.insert("prompt_tokens_details".into(), Value::Dict(dict! {"cached_tokens" => *c}));
         }
         if self.request.crucible_metrics {
@@ -682,7 +698,22 @@ impl CompletionResponse {
             if let Some(t) = timing {
                 body.extend(t);
             }
-            self.send_json(wire, Value::Dict(body))
+            if self.hold_reply {
+                let raw = Value::Dict(body);
+                let reply = if let Some(sink) = self.sink.as_mut() {
+                    let view = OutView {
+                        prompt_count: self.prompt_count,
+                        matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
+                    };
+                    sink.reply(&raw, &view)
+                } else {
+                    raw
+                };
+                self.held_reply = Some(reply);
+                Ok(())
+            } else {
+                self.send_json(wire, Value::Dict(body))
+            }
         }
     }
 

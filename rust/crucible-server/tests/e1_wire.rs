@@ -58,6 +58,7 @@ fn wire() -> (Wire, Arc<Mutex<Vec<String>>>) {
         client_request_id: None,
         log: Arc::new(Lines::default()),
         canary: false,
+        extra_headers: vec![],
     };
     (w, calls)
 }

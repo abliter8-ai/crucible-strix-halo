@@ -271,6 +271,7 @@ fn exchange(
             client_request_id: None,
             log: record.clone(),
             canary: false,
+            extra_headers: vec![],
         };
         Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
     }
@@ -701,6 +702,7 @@ fn kv_pool_endpoint_enforces_auth_local_host_and_returns_pooled_and_non_pooled_s
                 client_request_id: None,
                 log: record.clone(),
                 canary: false,
+                extra_headers: vec![],
             };
             Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
         }

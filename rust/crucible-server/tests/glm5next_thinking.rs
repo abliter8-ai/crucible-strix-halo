@@ -167,6 +167,7 @@ fn glm5next_returns_visible_text_after_a_natural_or_forced_close() {
                     client_request_id: None,
                     log,
                     canary: false,
+                    extra_headers: vec![],
                 };
                 Handler::new(&s, wire, req).dispatch_raising().unwrap();
                 let response = e1_common::j(std::str::from_utf8(&reply.lock().unwrap()).unwrap());
