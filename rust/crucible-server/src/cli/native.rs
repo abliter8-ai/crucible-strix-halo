@@ -564,6 +564,9 @@ impl Startup for NativeStartup {
             o.kittycart.mode = mode;
         }
         o.kittycart.receipt_jsonl = kw_str(&call, "kittycart_receipt_jsonl");
+        o.kittycart.lock_scope = kw_str(&call, "kittycart_lock_scope");
+        o.kittycart.overlay_state_dir = kw_str(&call, "kittycart_overlay_state_dir");
+        o.kittycart.ledger_dir = kw_str(&call, "kittycart_ledger_dir");
         let api_key = match kw_obj(&call, "api_key") {
             Some(NativeObj::KeyGate(k)) => Some(k.clone()),
             _ => None,

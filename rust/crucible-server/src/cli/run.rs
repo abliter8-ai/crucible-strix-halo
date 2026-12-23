@@ -1184,6 +1184,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         feel: args.str("kittycart_feel"),
         mode: args.str("kittycart_mode").unwrap_or_else(|| crate::kittycart::DEFAULT_MODE.to_owned()),
         receipt_jsonl: args.str("kittycart_receipt_jsonl"),
+        lock_scope: args.str("kittycart_lock_scope"),
+        overlay_state_dir: args.str("kittycart_overlay_state_dir"),
+        ledger_dir: args.str("kittycart_ledger_dir"),
     };
     if kittycart.feel.is_some() && !kittycart.is_enabled() {
         return Err(m.error("--kittycart-feel requires --kittycart-dir or --kittycart-overlay"));
@@ -1544,6 +1547,15 @@ fn serve<S: Startup>(
     call = call.kw("kittycart_mode", A::str(&p.kittycart.mode));
     if let Some(ref r) = p.kittycart.receipt_jsonl {
         call = call.kw("kittycart_receipt_jsonl", A::str(r));
+    }
+    if let Some(ref ls) = p.kittycart.lock_scope {
+        call = call.kw("kittycart_lock_scope", A::str(ls));
+    }
+    if let Some(ref od) = p.kittycart.overlay_state_dir {
+        call = call.kw("kittycart_overlay_state_dir", A::str(od));
+    }
+    if let Some(ref ld) = p.kittycart.ledger_dir {
+        call = call.kw("kittycart_ledger_dir", A::str(ld));
     }
     let service = s.service(call)?;
     let handler = s.handler_for(&service)?;

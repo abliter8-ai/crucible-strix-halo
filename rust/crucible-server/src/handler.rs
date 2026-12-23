@@ -516,12 +516,43 @@ impl<'s> Handler<'s> {
                 })?,
                 None => 50,
             };
-            let scope = query_param(query, "scope");
+            let scope = query_param(query, "scope")
+                .or_else(|| self.headers().get("X-KittyCart-Scope").map(str::to_owned));
             return self.wire.send_json(200, &kc.recent_receipts(limit, scope.as_deref()), &[]);
+        }
+        if path == "/v1/kittycart/history" {
+            let Some(kc) = service.kittycart() else {
+                return self.wire.send_json(200, &Value::Dict(dict! {"scope" => "public", "records" => ints(&[])}), &[]);
+            };
+            let scope = self
+                .headers()
+                .get("X-KittyCart-Scope")
+                .map(str::to_owned)
+                .or_else(|| query_param(query, "scope"));
+            let rec_id = query_param(query, "record_id");
+            return self.wire.send_json(200, &kc.history_json(scope.as_deref(), rec_id.as_deref()), &[]);
+        }
+        if path == "/v1/kittycart/ledger" {
+            let Some(kc) = service.kittycart() else {
+                return self.wire.send_json(200, &Value::Dict(dict! {"scope" => "public", "events" => ints(&[])}), &[]);
+            };
+            let limit = match query_param(query, "limit") {
+                Some(raw) => raw.parse::<u32>().map_err(|_| {
+                    ApiError::param("limit must be a positive integer.", "limit")
+                })?,
+                None => 50,
+            };
+            let scope = self
+                .headers()
+                .get("X-KittyCart-Scope")
+                .map(str::to_owned)
+                .or_else(|| query_param(query, "scope"));
+            return self.wire.send_json(200, &kc.ledger_json(scope.as_deref(), limit), &[]);
         }
         if let Some(raw_id) = path.strip_prefix("/v1/kittycart/receipts/") {
             let rid = percent_decode(raw_id);
-            let Some(row) = service.kittycart().and_then(|kc| kc.get_receipt(&rid)) else {
+            let sc = self.headers().get("X-KittyCart-Scope").map(str::to_owned);
+            let Some(row) = service.kittycart().and_then(|kc| kc.get_receipt(&rid, sc.as_deref())) else {
                 return Err(ApiError::status(format!("receipt '{rid}' not found"), 404).into());
             };
             return self.wire.send_json(200, &row, &[]);
@@ -847,7 +878,8 @@ impl<'s> Handler<'s> {
                 self.body_read = true;
                 None
             };
-            let Some(fixture) = service.kittycart().and_then(|kc| kc.export_regression(&rid, question.as_deref()))
+            let sc = self.headers().get("X-KittyCart-Scope").map(str::to_owned);
+            let Some(fixture) = service.kittycart().and_then(|kc| kc.export_regression(&rid, question.as_deref(), sc.as_deref()))
             else {
                 return Err(ApiError::status(format!("receipt '{rid}' not found"), 404).into());
             };
@@ -1031,6 +1063,8 @@ impl<'s> Handler<'s> {
                 comp_tokens,
                 kc_started.elapsed().as_secs_f64() * 1000.0,
                 &guided_ids,
+                kc_opts.task_id.as_deref(),
+                kc_opts.session_id.as_deref(),
             );
         }
         *finished = Some((final_request, final_prompt_ids));

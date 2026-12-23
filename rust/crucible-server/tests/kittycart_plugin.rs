@@ -709,6 +709,19 @@ mod ffi_tests {
         assert_eq!(exp.status, vec![200]);
         let exp_v = pyjson::loads(&exp.writes[0]).unwrap();
         assert_eq!(exp_v.get("schema").and_then(Value::as_str), Some("kittycart-regression-v1"));
+        assert_eq!(exp_v.get("origin").and_then(Value::as_str), Some("delivery_receipt_unverified"));
+        assert!(matches!(exp_v.get("verified_for_learning"), Some(Value::Bool(false))));
         assert_eq!(exp_v.get("expected_map").and_then(Value::as_str), Some("map-eng-halogen"));
+
+        let hist = send_http(&svc, &rec, "GET", "/v1/kittycart/history?scope=project:alpha", None);
+        assert_eq!(hist.status, vec![200]);
+        let hist_v = pyjson::loads(&hist.writes[0]).unwrap();
+        assert_eq!(hist_v.get("scope").and_then(Value::as_str), Some("project:alpha"));
+
+        let ldg = send_http(&svc, &rec, "GET", "/v1/kittycart/ledger?scope=project:alpha", None);
+        assert_eq!(ldg.status, vec![200]);
+        let ldg_v = pyjson::loads(&ldg.writes[0]).unwrap();
+        assert_eq!(ldg_v.get("scope").and_then(Value::as_str), Some("project:alpha"));
+        assert!(!ldg_v.get("events").and_then(Value::as_list).unwrap().is_empty());
     }
 }

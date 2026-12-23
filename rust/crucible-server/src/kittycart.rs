@@ -20,8 +20,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CONSOLE_HTML: &str = include_str!("../assets/kittyCart-Console.html");
 pub const DEFAULT_MODE: &str = "hybrid-map";
 pub const FETCH_PREFIX: &str = "FETCH:";
-pub const BODY_OPTION_KEYS: [&str; 4] =
-    ["kittycart_scope", "kittycart_mode", "kittycart_strict", "feel_intensity"];
+pub const BODY_OPTION_KEYS: [&str; 6] = [
+    "kittycart_scope",
+    "kittycart_mode",
+    "kittycart_strict",
+    "feel_intensity",
+    "kittycart_task_id",
+    "kittycart_session_id",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KittyCartConfig {
@@ -30,6 +36,9 @@ pub struct KittyCartConfig {
     pub feel: Option<String>,
     pub mode: String,
     pub receipt_jsonl: Option<String>,
+    pub lock_scope: Option<String>,
+    pub overlay_state_dir: Option<String>,
+    pub ledger_dir: Option<String>,
 }
 
 impl Default for KittyCartConfig {
@@ -40,6 +49,9 @@ impl Default for KittyCartConfig {
             feel: None,
             mode: DEFAULT_MODE.to_owned(),
             receipt_jsonl: None,
+            lock_scope: None,
+            overlay_state_dir: None,
+            ledger_dir: None,
         }
     }
 }
@@ -57,6 +69,8 @@ pub struct KittyCartRequestOpts {
     pub strict: bool,
     pub feel_intensity: Option<f32>,
     pub explicit_ablate: bool,
+    pub task_id: Option<String>,
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,10 +84,13 @@ pub struct RouteOutcome {
     pub scope: String,
     pub tenant_key: String,
     pub tenant_hex: Option<String>,
+    pub overlay_generation: i64,
+    pub revocation_epoch: i64,
     pub revision: String,
     pub map_id: Option<String>,
     pub needs_guided_lookup: bool,
     pub hit_ids: Vec<String>,
+    pub card_versions: Vec<(String, String)>,
     pub cartridges: Vec<String>,
     pub private_overlay_hits: i64,
     pub scope_filtered_count: i64,
@@ -93,6 +110,8 @@ impl RouteOutcome {
             ("X-KittyCart-Effective-Mode".to_owned(), self.effective_mode.clone()),
             ("X-KittyCart-Scope".to_owned(), self.scope.clone()),
             ("X-KittyCart-Tenant-Key".to_owned(), self.tenant_key.clone()),
+            ("X-KittyCart-Overlay-Gen".to_owned(), self.overlay_generation.to_string()),
+            ("X-KittyCart-Revocation-Epoch".to_owned(), self.revocation_epoch.to_string()),
             (
                 "X-KittyCart-Feel-Active".to_owned(),
                 if self.feel_active { "true" } else { "false" }.to_owned(),
@@ -160,6 +179,16 @@ pub fn extract_request_opts(body: &mut Value, headers: &crate::conn::Headers) ->
                 }
             }
         }
+        if let Some(v) = d.shift_remove("kittycart_task_id") {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                opts.task_id = Some(s.to_owned());
+            }
+        }
+        if let Some(v) = d.shift_remove("kittycart_session_id") {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                opts.session_id = Some(s.to_owned());
+            }
+        }
         let ablate_explicit = d.get(crate::ablation::REQUEST_FIELD).is_some_and(|v| !v.is_null());
         let extra_ablate = d
             .get("extra_body")
@@ -183,6 +212,21 @@ pub fn extract_request_opts(body: &mut Value, headers: &crate::conn::Headers) ->
     if opts.mode.is_none() {
         opts.mode = headers
             .get("X-KittyCart-Mode")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    if opts.task_id.is_none() {
+        opts.task_id = headers
+            .get("X-KittyCart-Task-Id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    if opts.session_id.is_none() {
+        opts.session_id = headers
+            .get("X-KittyCart-Session-Id")
+            .or_else(|| headers.get("X-Session-Id"))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
@@ -384,15 +428,21 @@ fn parse_outcome(val: Value) -> Result<RouteOutcome, String> {
     let scope = get_str(&d_val, "scope").unwrap_or("public").to_owned();
     let tenant_key = get_str(&d_val, "tenant_key").unwrap_or("public").to_owned();
     let tenant_hex = derive_tenant_hex(&tenant_key);
+    let overlay_generation = as_int(d_val.get("overlay_generation")).unwrap_or(0);
+    let revocation_epoch = as_int(d_val.get("revocation_epoch")).unwrap_or(0);
     let revision = get_str(&d_val, "revision").unwrap_or_default().to_owned();
     let map_id = get_str(&d_val, "map_id").map(str::to_owned);
     let needs_guided_lookup = d_val.get("needs_guided_lookup").is_some_and(Value::truthy);
     let mut hit_ids = Vec::new();
+    let mut card_versions = Vec::new();
     let mut cart_set = BTreeSet::new();
     if let Some(Value::List(hits)) = d_val.get("hits") {
         for h in hits {
             if let Some(id) = h.get("record_id").and_then(Value::as_str) {
                 hit_ids.push(id.to_owned());
+                if let Some(ver) = h.get("fact_version").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    card_versions.push((id.to_owned(), ver.to_owned()));
+                }
             }
             if let Some(c) = h.get("cartridge").and_then(Value::as_str) {
                 cart_set.insert(c.to_owned());
@@ -417,10 +467,13 @@ fn parse_outcome(val: Value) -> Result<RouteOutcome, String> {
         scope,
         tenant_key,
         tenant_hex,
+        overlay_generation,
+        revocation_epoch,
         revision,
         map_id,
         needs_guided_lookup,
         hit_ids,
+        card_versions,
         cartridges: cart_set.into_iter().collect(),
         private_overlay_hits,
         scope_filtered_count,
@@ -449,7 +502,7 @@ mod imp {
         use super::*;
         pub enum KcStackHandle {}
         extern "C" {
-            pub fn kc_stack_open_v2(
+            pub fn kc_stack_open_v3(
                 cartridges_dir_or_csv: *const c_char,
                 overlays_csv: *const c_char,
                 feel_path: *const c_char,
@@ -459,6 +512,9 @@ mod imp {
                 top_m_total: u32,
                 engine_id: *const c_char,
                 receipt_jsonl: *const c_char,
+                lock_scope: *const c_char,
+                overlay_state_dir: *const c_char,
+                ledger_dir: *const c_char,
             ) -> *mut KcStackHandle;
             pub fn kc_stack_close(handle: *mut KcStackHandle);
             pub fn kc_stack_route_json(
@@ -480,9 +536,10 @@ mod imp {
                 handle: *mut KcStackHandle,
                 receipt_json_utf8: *const c_char,
             ) -> c_int;
-            pub fn kc_stack_get_receipt_json(
-                handle: *mut KcStackHandle,
+            pub fn kc_stack_get_receipt_scoped_json(
+                handle: *const KcStackHandle,
                 receipt_id: *const c_char,
+                scope_override: *const c_char,
             ) -> *mut c_char;
             pub fn kc_stack_info_json(handle: *mut KcStackHandle) -> *mut c_char;
             pub fn kc_stack_capabilities_json(handle: *mut KcStackHandle) -> *mut c_char;
@@ -492,6 +549,16 @@ mod imp {
                 scope_filter: *const c_char,
             ) -> *mut c_char;
             pub fn kc_stack_maps_json(handle: *mut KcStackHandle) -> *mut c_char;
+            pub fn kc_stack_history_json(
+                handle: *const KcStackHandle,
+                scope_override: *const c_char,
+                record_id: *const c_char,
+            ) -> *mut c_char;
+            pub fn kc_stack_ledger_json(
+                handle: *const KcStackHandle,
+                scope_override: *const c_char,
+                limit: u32,
+            ) -> *mut c_char;
             pub fn kc_string_free(ptr: *mut c_char);
         }
     }
@@ -549,9 +616,15 @@ mod imp {
             let mode_c = CString::new(mode_s).map_err(|_| "invalid kittycart-mode".to_owned())?;
             let eid_c = CString::new("crucible").unwrap();
             let rcpt_c = opt_cstr(config.receipt_jsonl.as_deref())?;
+            let env_lock = std::env::var("KITTYCART_LOCK_SCOPE").ok();
+            let lock_c = opt_cstr(config.lock_scope.as_deref().or(env_lock.as_deref()))?;
+            let env_ov = std::env::var("KITTYCART_OVERLAY_STATE_DIR").ok();
+            let ov_c = opt_cstr(config.overlay_state_dir.as_deref().or(env_ov.as_deref()))?;
+            let env_led = std::env::var("KITTYCART_LEDGER_DIR").ok();
+            let led_c = opt_cstr(config.ledger_dir.as_deref().or(env_led.as_deref()))?;
 
             let handle = unsafe {
-                ffi::kc_stack_open_v2(
+                ffi::kc_stack_open_v3(
                     carts_c.as_ptr(),
                     overlays_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
                     feel_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
@@ -561,6 +634,9 @@ mod imp {
                     0,
                     eid_c.as_ptr(),
                     rcpt_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    lock_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    ov_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    led_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
                 )
             };
             if handle.is_null() {
@@ -620,14 +696,23 @@ mod imp {
             completion_tokens: i64,
             total_ms: f64,
             guided_lookup_ids: &[String],
+            task_id: Option<&str>,
+            session_id: Option<&str>,
         ) -> Result<(), String> {
             let d = Value::Dict(dec.raw.clone());
+            let mut cv = Dict::new();
+            for (cid, ver) in &dec.card_versions {
+                cv.insert(cid.clone(), Value::Str(ver.clone()));
+            }
+            let elapsed_ms = (total_ms * 100.0).round() / 100.0;
             let rcpt = dict! {
                 "receipt_id" => dec.receipt_id.clone(),
                 "timestamp_unix_ms" => unix_ms(),
                 "revision" => dec.revision.clone(),
                 "scope" => dec.scope.clone(),
                 "tenant_key" => dec.tenant_key.clone(),
+                "task_id" => task_id.map(Value::str).unwrap_or(Value::Null),
+                "session_id" => session_id.map(Value::str).unwrap_or(Value::Null),
                 "engine_id" => "crucible",
                 "weights_sha256" => "",
                 "capabilities_mode" => "nope",
@@ -636,6 +721,9 @@ mod imp {
                 "route_mode" => dec.route_mode.clone(),
                 "map_id" => dec.map_id.clone(),
                 "delivered_cards" => Value::List(dec.hit_ids.iter().cloned().map(Value::Str).collect()),
+                "card_versions" => Value::Dict(cv),
+                "overlay_generation" => dec.overlay_generation,
+                "revocation_epoch" => dec.revocation_epoch,
                 "rejected_alternatives" => d.get("rejected_alternatives").cloned().unwrap_or_else(|| Value::List(vec![])),
                 "filter_reasons" => d.get("filter_reasons").cloned().unwrap_or_else(|| Value::List(vec![])),
                 "private_overlay_hits" => dec.private_overlay_hits,
@@ -651,7 +739,16 @@ mod imp {
                 "completion_tokens" => completion_tokens.max(0),
                 "first_server_tok_ms" => 0.0f64,
                 "first_visible_tok_ms" => 0.0f64,
-                "total_ms" => (total_ms * 100.0).round() / 100.0,
+                "measured_prefill_ms" => Value::Null,
+                "ttft_ms" => Value::Null,
+                "completion_ms" => elapsed_ms,
+                "metric_availability" => Value::Dict(dict! {
+                    "prefill_ms" => false,
+                    "ttft_ms" => false,
+                    "completion_ms" => true,
+                    "cached_tokens" => cached_tokens >= 0,
+                }),
+                "total_ms" => elapsed_ms,
                 "guided_lookup_used" => !guided_lookup_ids.is_empty(),
                 "guided_lookup_ids" => Value::List(guided_lookup_ids.iter().cloned().map(Value::Str).collect()),
             };
@@ -696,30 +793,72 @@ mod imp {
             unsafe { take_c_json(ptr) }.ok().flatten().unwrap_or_else(|| Value::List(vec![]))
         }
 
-        pub fn get_receipt(&self, receipt_id: &str) -> Option<Value> {
+        pub fn get_receipt(&self, receipt_id: &str, scope: Option<&str>) -> Option<Value> {
             let id_c = CString::new(receipt_id).ok()?;
-            let ptr = unsafe { ffi::kc_stack_get_receipt_json(self.raw, id_c.as_ptr()) };
+            let sc_c = opt_cstr(scope).ok().flatten();
+            let ptr = unsafe {
+                ffi::kc_stack_get_receipt_scoped_json(
+                    self.raw,
+                    id_c.as_ptr(),
+                    sc_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                )
+            };
             unsafe { take_c_json(ptr) }.ok().flatten()
         }
 
-        pub fn export_regression(&self, receipt_id: &str, question: Option<&str>) -> Option<Value> {
-            let rcpt = self.get_receipt(receipt_id)?;
-            let scope = get_str(&rcpt, "scope").unwrap_or("public");
+        pub fn history_json(&self, scope: Option<&str>, record_id: Option<&str>) -> Value {
+            let sc_c = opt_cstr(scope).ok().flatten();
+            let rid_c = opt_cstr(record_id).ok().flatten();
+            let ptr = unsafe {
+                ffi::kc_stack_history_json(
+                    self.raw,
+                    sc_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    rid_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                )
+            };
+            unsafe { take_c_json(ptr) }
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Value::Dict(dict! {"scope" => "public", "records" => Value::List(vec![])}))
+        }
+
+        pub fn ledger_json(&self, scope: Option<&str>, limit: u32) -> Value {
+            let sc_c = opt_cstr(scope).ok().flatten();
+            let ptr = unsafe {
+                ffi::kc_stack_ledger_json(
+                    self.raw,
+                    sc_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    limit.clamp(1, 500),
+                )
+            };
+            unsafe { take_c_json(ptr) }
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Value::Dict(dict! {"scope" => "public", "events" => Value::List(vec![])}))
+        }
+
+        pub fn export_regression(&self, receipt_id: &str, question: Option<&str>, scope: Option<&str>) -> Option<Value> {
+            let rcpt = self.get_receipt(receipt_id, scope)?;
+            let rcpt_scope = get_str(&rcpt, "scope").unwrap_or("public");
             let mode = get_str(&rcpt, "effective_mode")
                 .or_else(|| get_str(&rcpt, "mode"))
                 .unwrap_or(DEFAULT_MODE);
             let map_id = rcpt.get("map_id").cloned().unwrap_or(Value::Null);
             let cards = rcpt.get("delivered_cards").cloned().unwrap_or_else(|| Value::List(vec![]));
+            let task_id = rcpt.get("task_id").cloned().unwrap_or(Value::Null);
             let q = question
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Regression prompt imported from Crucible kittyCart runtime receipt.");
             Some(Value::Dict(dict! {
                 "schema" => "kittycart-regression-v1",
+                "origin" => "delivery_receipt_unverified",
+                "verified_for_learning" => false,
                 "id" => format!("REG-{receipt_id}"),
                 "receipt_id" => receipt_id,
+                "task_id" => task_id,
                 "bucket" => "console_export",
-                "scope" => scope,
+                "scope" => rcpt_scope,
                 "mode" => mode,
                 "expected_map" => map_id,
                 "expected_cards" => cards,
@@ -761,6 +900,8 @@ mod imp {
             _completion_tokens: i64,
             _total_ms: f64,
             _guided_lookup_ids: &[String],
+            _task_id: Option<&str>,
+            _session_id: Option<&str>,
         ) -> Result<(), String> {
             Ok(())
         }
@@ -776,10 +917,16 @@ mod imp {
         pub fn recent_receipts(&self, _limit: u32, _scope: Option<&str>) -> Value {
             Value::List(vec![])
         }
-        pub fn get_receipt(&self, _receipt_id: &str) -> Option<Value> {
+        pub fn get_receipt(&self, _receipt_id: &str, _scope: Option<&str>) -> Option<Value> {
             None
         }
-        pub fn export_regression(&self, _receipt_id: &str, _question: Option<&str>) -> Option<Value> {
+        pub fn history_json(&self, _scope: Option<&str>, _record_id: Option<&str>) -> Value {
+            Value::Dict(dict! {"scope" => "public", "records" => Value::List(vec![])})
+        }
+        pub fn ledger_json(&self, _scope: Option<&str>, _limit: u32) -> Value {
+            Value::Dict(dict! {"scope" => "public", "events" => Value::List(vec![])})
+        }
+        pub fn export_regression(&self, _receipt_id: &str, _question: Option<&str>, _scope: Option<&str>) -> Option<Value> {
             None
         }
     }
