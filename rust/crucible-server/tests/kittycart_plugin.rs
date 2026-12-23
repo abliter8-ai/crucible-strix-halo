@@ -284,8 +284,37 @@ fn tenant_hex_and_message_injection_helpers() {
     ];
     inject_context_into_request(&mut req, "<kittycart_verified_reference>\nref\n</kittycart_verified_reference>");
     let sys_content = req.messages[0].get("content").and_then(Value::as_str).unwrap();
-    assert!(sys_content.starts_with("Caller system prompt."));
-    assert!(sys_content.contains("<kittycart_verified_reference>"));
+    let user_content = req.messages[1].get("content").and_then(Value::as_str).unwrap();
+    assert_eq!(sys_content, "Caller system prompt.");
+    assert!(user_content.starts_with("<kittycart_verified_reference>"));
+    assert!(user_content.ends_with("Question"));
+
+    // Stateless request without leading system still injects a system block at index 0.
+    let mut stateless = Request::new("chat", "crucible", 32, 0);
+    stateless.messages = vec![Value::Dict(dict! {"role" => "user", "content" => "Standalone question"})];
+    inject_context_into_request(&mut stateless, "<kittycart_verified_reference>\nstateless\n</kittycart_verified_reference>");
+    assert_eq!(stateless.messages[0].get("role").and_then(Value::as_str), Some("system"));
+    assert_eq!(stateless.messages[1].get("content").and_then(Value::as_str), Some("Standalone question"));
+
+    // Two consecutive requests sharing a pinned system message produce identical leading system tokens
+    // even when dynamic Type-1 context blocks differ.
+    let mut req_a = Request::new("chat", "crucible", 32, 0);
+    req_a.messages = vec![
+        Value::Dict(dict! {"role" => "system", "content" => "Pinned personal card prefix."}),
+        Value::Dict(dict! {"role" => "user", "content" => "First turn question"}),
+    ];
+    inject_context_into_request(&mut req_a, "<kittycart_verified_reference>\ncard-A\n</kittycart_verified_reference>");
+    let mut req_b = Request::new("chat", "crucible", 32, 0);
+    req_b.messages = vec![
+        Value::Dict(dict! {"role" => "system", "content" => "Pinned personal card prefix."}),
+        Value::Dict(dict! {"role" => "user", "content" => "Second turn question"}),
+    ];
+    inject_context_into_request(&mut req_b, "<kittycart_verified_reference>\ncard-B\n</kittycart_verified_reference>");
+    assert_eq!(
+        req_a.messages[0].get("content").and_then(Value::as_str),
+        req_b.messages[0].get("content").and_then(Value::as_str),
+    );
+    assert!(req_b.messages[1].get("content").and_then(Value::as_str).unwrap().contains("card-B"));
 
     assert_eq!(parse_fetch_directive("FETCH: CARD-01, CARD-02"), vec!["CARD-01", "CARD-02"]);
     assert!(CONSOLE_HTML.contains("kittyCart"));
@@ -644,8 +673,11 @@ mod ffi_tests {
         let rcpt_dom = hdr_value(&t_dom.headers, "X-KittyCart-Receipt-Id").unwrap().to_string();
         let sub_dom = &t_dom.submissions[0];
         let prompt_str: String = sub_dom.0.iter().map(|&b| b as u8 as char).collect();
+        let sys_toks: Vec<i64> = "Keep concise.".bytes().map(i64::from).collect();
+        assert!(sub_dom.0.windows(sys_toks.len()).any(|w| w == sys_toks.as_slice()));
         assert!(prompt_str.contains("Keep concise."));
         assert!(prompt_str.contains("HALOGEN_NGRAM_PREWARM=0"));
+        assert!(sub_dom.0.starts_with(&sub_dom.0[..sys_toks.len().min(sub_dom.0.len())]));
         assert!(sub_dom.2.get("tenant").is_none(), "public request must omit tenant");
         assert!(matches!(sub_dom.2.get("ablate"), Some(Value::Int(1))));
 

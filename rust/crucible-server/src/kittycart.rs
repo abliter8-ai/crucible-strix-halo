@@ -285,9 +285,8 @@ pub fn is_strict_chat_request(request: &Request, api_body: &Value) -> bool {
     false
 }
 
-/// Inject `[Type 2 Map] + [Public Type 1] + [<kittycart_private_overlay>]` at message 0,
-/// appending AFTER any caller-provided leading system message so caller instructions and
-/// shared leading prefix tokens remain intact.
+/// Inject `[Type 2 Map] + [Public Type 1] + [<kittycart_private_overlay>]` without mutating any
+/// caller-provided leading `system` prompt so shared leading system/tool KV prefix checkpoints survive.
 pub fn inject_context_into_request(request: &mut Request, context_block: &str) {
     if context_block.trim().is_empty() {
         return;
@@ -298,8 +297,39 @@ pub fn inject_context_into_request(request: &mut Request, context_block: &str) {
         }
         return;
     }
-    if let Some(Value::Dict(first)) = request.messages.first_mut() {
-        if first.get("role").and_then(Value::as_str) == Some("system") {
+    let has_leading_system = matches!(
+        request.messages.first(),
+        Some(Value::Dict(first)) if first.get("role").and_then(Value::as_str) == Some("system")
+    );
+    if has_leading_system {
+        if let Some(last_user) = request.messages.iter_mut().rev().find_map(|msg| match msg {
+            Value::Dict(d) if d.get("role").and_then(Value::as_str) == Some("user") => Some(d),
+            _ => None,
+        }) {
+            match last_user.get_mut("content") {
+                Some(Value::Str(s)) => {
+                    if s.is_empty() {
+                        *s = context_block.to_owned();
+                    } else {
+                        *s = format!("{context_block}\n\n{s}");
+                    }
+                }
+                Some(Value::List(parts)) => {
+                    parts.insert(
+                        0,
+                        Value::Dict(dict! {
+                            "type" => "text",
+                            "text" => format!("{context_block}\n\n"),
+                        }),
+                    );
+                }
+                _ => {
+                    last_user.insert("content".into(), Value::str(context_block));
+                }
+            }
+            return;
+        }
+        if let Some(Value::Dict(first)) = request.messages.first_mut() {
             match first.get_mut("content") {
                 Some(Value::Str(s)) if !s.is_empty() => {
                     let sep = if s.ends_with('\n') { "" } else { "\n\n" };
