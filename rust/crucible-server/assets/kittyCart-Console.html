@@ -193,6 +193,55 @@
       </div>
     </div>
   </section>
+
+  <section class="card" id="morningReviewCard">
+    <div class="card-head">
+      <span>dreamKitty Morning Review (CP-3 Read-Only)</span>
+      <span>
+        <span class="badge info" id="mrScopeBadge">scope: public</span>
+        <span class="badge" id="mrStatusBadge">loading</span>
+        <span class="badge" id="mrRollbackBadge">rollback: g0</span>
+      </span>
+    </div>
+    <div class="card-body">
+      <div class="detail-kv" id="mrSummaryKv">
+        <div class="detail-box"><div class="k">Evidence Coverage</div><div class="v" id="mrEvidence">-</div></div>
+        <div class="detail-box"><div class="k">Promoted Working Set</div><div class="v" id="mrPromoted">-</div></div>
+        <div class="detail-box"><div class="k">Demoted IDs</div><div class="v" id="mrDemoted">-</div></div>
+        <div class="detail-box"><div class="k">Personal Footprint</div><div class="v" id="mrMib">0 MiB</div></div>
+      </div>
+      <div class="grid2" style="margin-bottom:10px;">
+        <div class="detail-box">
+          <div class="k">Live Observations (<span class="mono">source: live_observation</span>)</div>
+          <div class="v" id="mrLiveObs">measured: 0 · warm saved: n/a · p95 TTFT: n/a · failed: 0</div>
+        </div>
+        <div class="detail-box">
+          <div class="k">Replay Estimates (<span class="mono">source: replay_estimate</span>)</div>
+          <div class="v" id="mrReplayEst">unavailable</div>
+        </div>
+      </div>
+      <div class="detail-box" style="margin-bottom:10px;">
+        <div class="k">Weekly Type-3 Behaviour Candidate (<span id="mrBehLive" class="mono">activated_live: false</span>)</div>
+        <div class="v" id="mrBehaviour">No isolated candidate built yet; architectKitty remains fixed.</div>
+      </div>
+      <div class="grid2">
+        <div>
+          <div style="margin-bottom:4px;"><strong>Rejected Candidates &amp; Reasons</strong></div>
+          <table>
+            <thead><tr><th>Card</th><th>Delivered / Verified</th><th>Reason</th></tr></thead>
+            <tbody id="mrRejectedRows"><tr><td colspan="3" class="muted">None</td></tr></tbody>
+          </table>
+        </div>
+        <div>
+          <div style="margin-bottom:4px;"><strong>Fact Revisions</strong></div>
+          <table>
+            <thead><tr><th>Record</th><th>Current</th><th>Superseded / Revoked</th></tr></thead>
+            <tbody id="mrRevisionRows"><tr><td colspan="3" class="muted">None</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -319,6 +368,71 @@
     </tr>`).join("");
   }
 
+  function renderMorningReview(mr) {
+    if (!mr || mr.error) {
+      $("mrScopeBadge").textContent = "scope: " + esc((mr && mr.scope) || "denied");
+      $("mrStatusBadge").textContent = (mr && mr.error) || "unavailable";
+      $("mrStatusBadge").className = "badge warn";
+      return;
+    }
+    const pws = mr.personal_working_set || {};
+    const ev = mr.evidence_coverage || {};
+    const live = mr.live_observations || {};
+    const rep = mr.replay_estimates || {};
+    const beh = mr.weekly_behaviour_candidate || {};
+    const promo = pws.promoted_ids || [];
+    const demo = pws.demoted_ids || [];
+
+    $("mrScopeBadge").textContent = "scope: " + (mr.scope || "public");
+    $("mrStatusBadge").textContent = promo.length ? ("active (" + promo.length + ")") : "0 promotions (valid)";
+    $("mrStatusBadge").className = promo.length ? "badge ok" : "badge info";
+    $("mrRollbackBadge").textContent = "rollback: g" + (pws.rollback_generation ?? 0) + " (ov g" + (pws.overlay_rollback_generation ?? 0) + ")";
+    $("mrEvidence").textContent = (ev.credited_verified_outcomes || 0) + " verified / " + (ev.delivery_receipts || 0) + " deliveries (" + (ev.conflicts_and_corrections || 0) + " conflicts)";
+    $("mrPromoted").textContent = promo.length ? promo.join(", ") : "0 promoted (valid empty set)";
+    $("mrDemoted").textContent = demo.length ? demo.join(", ") : "none";
+    $("mrMib").textContent = Number(pws.derived_mib || 0).toFixed(4) + " MiB";
+
+    const liveP95 = live.p95_ttft_ms != null ? (Number(live.p95_ttft_ms).toFixed(1) + "ms") : "n/a (null)";
+    const liveSaved = live.warm_time_saved_ms != null ? (Number(live.warm_time_saved_ms).toFixed(1) + "ms") : "n/a (null)";
+    const liveFails = (live.failed_checks || []).length;
+    $("mrLiveObs").textContent = `requests=${live.measured_requests || 0} | warm_saved=${liveSaved} | p95_ttft=${liveP95} | failed=${liveFails}`;
+
+    if (rep.available) {
+      const repSaved = rep.warm_time_saved_ms != null ? (Number(rep.warm_time_saved_ms).toFixed(1) + "ms") : "n/a";
+      const repP95 = rep.p95_ttft_ms_cand != null ? (Number(rep.p95_ttft_ms_cand).toFixed(1) + "ms") : "n/a";
+      const repFails = (rep.failed_checks || []).length;
+      $("mrReplayEst").textContent = `warm_saved=${repSaved} | cand_p95=${repP95} | sec/MiB=${rep.saved_sec_per_mib ?? "n/a"} | failed=${repFails}`;
+    } else {
+      $("mrReplayEst").textContent = "No replay estimate snapshot attached.";
+    }
+
+    $("mrBehLive").textContent = "activated_live: " + String(Boolean(beh.activated_live)) + " | architectKitty fixed: " + String(beh.architect_kitty_fixed !== false);
+    if (beh.available) {
+      const ur = beh.unseen_replay || {};
+      $("mrBehaviour").textContent = `personal_pref=${beh.personal_preference_count || 0}, project_practice=${beh.project_practice_count || 0} | replay wins=${ur.wins ?? 0}, losses=${ur.losses ?? 0}, refusals=${ur.refusals ?? 0}, auto_gate=${ur.auto_gate_pass ?? "n/a"}`;
+    } else {
+      $("mrBehaviour").textContent = "No weekly behaviour candidate snapshot; architectKitty fixed & live activation off.";
+    }
+
+    const rej = pws.rejected_candidates || [];
+    $("mrRejectedRows").innerHTML = rej.map((r) => `<tr>
+      <td class="mono">${esc(r.card_id)}</td>
+      <td class="mono">${esc(String(r.delivered_count ?? "-"))} / ${esc(String(r.verified_use_count ?? "-"))}</td>
+      <td><span class="badge warn">${esc(r.reason)}</span></td>
+    </tr>`).join("") || `<tr><td colspan="3" class="muted">None</td></tr>`;
+
+    const revs = mr.fact_revisions || [];
+    $("mrRevisionRows").innerHTML = revs.map((rv) => {
+      const sup = (rv.superseded_versions || []).join(", ") || "none";
+      const statusTxt = rv.revoked ? ("REVOKED: " + (rv.revocation_reason || "yes")) : ("superseded: " + sup);
+      return `<tr>
+        <td class="mono">${esc(rv.record_id)}</td>
+        <td class="mono">${esc(rv.current_version || "-")}</td>
+        <td class="mono">${esc(statusTxt)}</td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="3" class="muted">None</td></tr>`;
+  }
+
   function renderDetail() {
     const pane = $("detailPane");
     if (!selectedReceipt) {
@@ -361,14 +475,19 @@
     try {
       const sc = ($("scopeFilter").value || "").trim();
       const qs = sc ? ("?limit=200&scope=" + encodeURIComponent(sc)) : "?limit=200";
-      const [rcptResp, infoResp, capResp] = await Promise.all([
+      const mrQs = sc && sc.toLowerCase() !== "all" ? ("?scope=" + encodeURIComponent(sc)) : "";
+      const [rcptResp, infoResp, capResp, mrResp] = await Promise.all([
         fetch(base + "/v1/kittycart/receipts" + qs),
         fetch(base + "/v1/cartridges").catch(() => null),
-        fetch(base + "/v1/kittycart/capabilities").catch(() => null)
+        fetch(base + "/v1/kittycart/capabilities").catch(() => null),
+        fetch(base + "/v1/kittycart/morning-review" + mrQs).catch(() => null)
       ]);
       if (rcptResp.ok) {
         allReceipts = await rcptResp.json();
         render();
+      }
+      if (mrResp && mrResp.ok) {
+        renderMorningReview(await mrResp.json());
       }
       let badgeParts = ["connected"];
       if (capResp && capResp.ok) {

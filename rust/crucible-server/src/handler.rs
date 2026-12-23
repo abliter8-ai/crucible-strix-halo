@@ -549,6 +549,21 @@ impl<'s> Handler<'s> {
                 .or_else(|| query_param(query, "scope"));
             return self.wire.send_json(200, &kc.ledger_json(scope.as_deref(), limit), &[]);
         }
+        if path == "/v1/kittycart/morning-review" {
+            let Some(kc) = service.kittycart() else {
+                return self.wire.send_json(
+                    200,
+                    &Value::Dict(dict! {"schema" => "kittycart-morning-review-v1", "scope" => "public", "read_only" => true}),
+                    &[],
+                );
+            };
+            let scope = self
+                .headers()
+                .get("X-KittyCart-Scope")
+                .map(str::to_owned)
+                .or_else(|| query_param(query, "scope"));
+            return self.wire.send_json(200, &kc.morning_review_json(scope.as_deref()), &[]);
+        }
         if let Some(raw_id) = path.strip_prefix("/v1/kittycart/receipts/") {
             let rid = percent_decode(raw_id);
             let sc = self.headers().get("X-KittyCart-Scope").map(str::to_owned);

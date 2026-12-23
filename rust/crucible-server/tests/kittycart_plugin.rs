@@ -723,5 +723,13 @@ mod ffi_tests {
         let ldg_v = pyjson::loads(&ldg.writes[0]).unwrap();
         assert_eq!(ldg_v.get("scope").and_then(Value::as_str), Some("project:alpha"));
         assert!(!ldg_v.get("events").and_then(Value::as_list).unwrap().is_empty());
+
+        let mr = send_http(&svc, &rec, "GET", "/v1/kittycart/morning-review?scope=project:alpha", None);
+        assert_eq!(mr.status, vec![200]);
+        let mr_v = pyjson::loads(&mr.writes[0]).unwrap();
+        assert_eq!(mr_v.get("schema").and_then(Value::as_str), Some("kittycart-morning-review-v1"));
+        assert_eq!(mr_v.get("scope").and_then(Value::as_str), Some("project:alpha"));
+        assert!(matches!(mr_v.get("read_only"), Some(Value::Bool(true))));
+        assert!(matches!(mr_v.get("zero_promotions_valid"), Some(Value::Bool(true))));
     }
 }

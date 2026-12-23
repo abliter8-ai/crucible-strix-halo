@@ -559,6 +559,10 @@ mod imp {
                 scope_override: *const c_char,
                 limit: u32,
             ) -> *mut c_char;
+            pub fn kc_stack_morning_review_json(
+                handle: *const KcStackHandle,
+                scope_override: *const c_char,
+            ) -> *mut c_char;
             pub fn kc_string_free(ptr: *mut c_char);
         }
     }
@@ -837,6 +841,20 @@ mod imp {
                 .unwrap_or_else(|| Value::Dict(dict! {"scope" => "public", "events" => Value::List(vec![])}))
         }
 
+        pub fn morning_review_json(&self, scope: Option<&str>) -> Value {
+            let sc_c = opt_cstr(scope).ok().flatten();
+            let ptr = unsafe {
+                ffi::kc_stack_morning_review_json(
+                    self.raw,
+                    sc_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                )
+            };
+            unsafe { take_c_json(ptr) }
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Value::Dict(dict! {"schema" => "kittycart-morning-review-v1", "scope" => "public", "read_only" => true}))
+        }
+
         pub fn export_regression(&self, receipt_id: &str, question: Option<&str>, scope: Option<&str>) -> Option<Value> {
             let rcpt = self.get_receipt(receipt_id, scope)?;
             let rcpt_scope = get_str(&rcpt, "scope").unwrap_or("public");
@@ -925,6 +943,9 @@ mod imp {
         }
         pub fn ledger_json(&self, _scope: Option<&str>, _limit: u32) -> Value {
             Value::Dict(dict! {"scope" => "public", "events" => Value::List(vec![])})
+        }
+        pub fn morning_review_json(&self, _scope: Option<&str>) -> Value {
+            Value::Dict(dict! {"schema" => "kittycart-morning-review-v1", "scope" => "public", "read_only" => true})
         }
         pub fn export_regression(&self, _receipt_id: &str, _question: Option<&str>, _scope: Option<&str>) -> Option<Value> {
             None
