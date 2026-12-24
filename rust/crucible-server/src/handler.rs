@@ -1017,7 +1017,8 @@ impl<'s> Handler<'s> {
             let candidate_ids = crate::kittycart::parse_fetch_directive(&beat1_text);
             let fetched_cards = if !candidate_ids.is_empty() {
                 if let (Some(kc), Some(dec)) = (service.kittycart(), kc_decision.as_ref()) {
-                    kc.fetch_cards(&candidate_ids, &dec.scope).unwrap_or_default()
+                    kc.fetch_cards_preferred(&candidate_ids, &dec.scope, dec.primary_slug.as_deref())
+                        .unwrap_or_default()
                 } else {
                     Vec::new()
                 }

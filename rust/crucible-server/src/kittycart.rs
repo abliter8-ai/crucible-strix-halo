@@ -90,6 +90,7 @@ pub struct RouteOutcome {
     pub map_id: Option<String>,
     pub needs_guided_lookup: bool,
     pub hit_ids: Vec<String>,
+    pub primary_slug: Option<String>,
     pub card_versions: Vec<(String, String)>,
     pub cartridges: Vec<String>,
     pub private_overlay_hits: i64,
@@ -464,10 +465,14 @@ fn parse_outcome(val: Value) -> Result<RouteOutcome, String> {
     let map_id = get_str(&d_val, "map_id").map(str::to_owned);
     let needs_guided_lookup = d_val.get("needs_guided_lookup").is_some_and(Value::truthy);
     let mut hit_ids = Vec::new();
+    let mut primary_slug: Option<String> = None;
     let mut card_versions = Vec::new();
     let mut cart_set = BTreeSet::new();
     if let Some(Value::List(hits)) = d_val.get("hits") {
         for h in hits {
+            if primary_slug.is_none() {
+                primary_slug = h.get("slug").and_then(Value::as_str).map(str::to_owned);
+            }
             if let Some(id) = h.get("record_id").and_then(Value::as_str) {
                 hit_ids.push(id.to_owned());
                 if let Some(ver) = h.get("fact_version").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -503,6 +508,7 @@ fn parse_outcome(val: Value) -> Result<RouteOutcome, String> {
         map_id,
         needs_guided_lookup,
         hit_ids,
+        primary_slug,
         card_versions,
         cartridges: cart_set.into_iter().collect(),
         private_overlay_hits,
@@ -561,6 +567,12 @@ mod imp {
                 handle: *mut KcStackHandle,
                 card_ids_csv: *const c_char,
                 scope_override: *const c_char,
+            ) -> *mut c_char;
+            pub fn kc_stack_fetch_cards_preferred_json(
+                handle: *mut KcStackHandle,
+                card_ids_csv: *const c_char,
+                scope_override: *const c_char,
+                preferred_slug: *const c_char,
             ) -> *mut c_char;
             pub fn kc_stack_record_receipt_json(
                 handle: *mut KcStackHandle,
@@ -710,12 +722,29 @@ mod imp {
         }
 
         pub fn fetch_cards(&self, ids: &[String], scope: &str) -> Result<Vec<Value>, String> {
+            self.fetch_cards_preferred(ids, scope, None)
+        }
+
+        pub fn fetch_cards_preferred(
+            &self,
+            ids: &[String],
+            scope: &str,
+            preferred_slug: Option<&str>,
+        ) -> Result<Vec<Value>, String> {
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
             let csv = CString::new(ids.join(",")).unwrap_or_default();
             let sc = CString::new(if scope.trim().is_empty() { "public" } else { scope.trim() }).unwrap_or_default();
-            let ptr = unsafe { ffi::kc_stack_fetch_cards_json(self.raw, csv.as_ptr(), sc.as_ptr()) };
+            let pref_c = opt_cstr(preferred_slug)?;
+            let ptr = unsafe {
+                ffi::kc_stack_fetch_cards_preferred_json(
+                    self.raw,
+                    csv.as_ptr(),
+                    sc.as_ptr(),
+                    pref_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                )
+            };
             Ok(match unsafe { take_c_json(ptr)? } {
                 Some(Value::List(v)) => v,
                 _ => Vec::new(),
@@ -938,6 +967,14 @@ mod imp {
             Err("kittyCart feature disabled".into())
         }
         pub fn fetch_cards(&self, _ids: &[String], _scope: &str) -> Result<Vec<Value>, String> {
+            Ok(Vec::new())
+        }
+        pub fn fetch_cards_preferred(
+            &self,
+            _ids: &[String],
+            _scope: &str,
+            _preferred_slug: Option<&str>,
+        ) -> Result<Vec<Value>, String> {
             Ok(Vec::new())
         }
         pub fn record_completion(
