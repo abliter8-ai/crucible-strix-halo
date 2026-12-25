@@ -955,7 +955,12 @@ impl<'s> Handler<'s> {
                     kc_opts.feel_intensity,
                 )
                 .map_err(|e| Fail::unexpected("RuntimeError", &e))?;
-            crate::kittycart::inject_context_into_request(&mut request, &dec.context_block);
+            crate::kittycart::inject_split_context_into_request(
+                &mut request,
+                &dec.system_prefix_block,
+                &dec.turn_context_block,
+                &dec.context_block,
+            );
             if service.ablate_available() && !kc_opts.explicit_ablate {
                 request.ablate = dec.feel_active && !dec.feel_gated_off;
             }

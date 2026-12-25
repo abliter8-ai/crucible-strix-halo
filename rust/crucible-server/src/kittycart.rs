@@ -98,6 +98,8 @@ pub struct RouteOutcome {
     pub feel_active: bool,
     pub feel_gated_off: bool,
     pub feel_tier: String,
+    pub system_prefix_block: String,
+    pub turn_context_block: String,
     pub context_block: String,
     pub router_us: f64,
     pub io_us: f64,
@@ -284,6 +286,165 @@ pub fn is_strict_chat_request(request: &Request, api_body: &Value) -> bool {
         }
     }
     false
+}
+
+fn strip_prior_turn_tags(text: &str) -> String {
+    if !text.contains("<kittycart_") {
+        return text.to_owned();
+    }
+    let mut cleaned = text.to_owned();
+    for tag in [
+        "kittycart_verified_reference",
+        "kittycart_private_overlay",
+        "kittycart_active_feel",
+        "kittycart_fetched_cards",
+        "kittycart_guided_lookup",
+    ] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        loop {
+            let lower = cleaned.to_ascii_lowercase();
+            let Some(start) = lower.find(&open_pat) else {
+                break;
+            };
+            let Some(end_rel) = lower[start..].find(&close_pat) else {
+                break;
+            };
+            let mut end = start + end_rel + close_pat.len();
+            if tag == "kittycart_verified_reference" {
+                let tail = cleaned[end..].trim_start_matches(['\r', '\n', ' ']);
+                if let Some(rest) = tail.strip_prefix(
+                    "The top matching Type-1 records from any subsystem map above are already attached inside <kittycart_verified_reference>",
+                ) {
+                    if let Some(dot_end) = rest.find("explicitly provided in the request.") {
+                        end += cleaned[end..].len() - rest.len()
+                            + dot_end
+                            + "explicitly provided in the request.".len();
+                    }
+                }
+            }
+            cleaned.replace_range(start..end, "");
+        }
+    }
+    cleaned.trim_start_matches(['\r', '\n']).to_owned()
+}
+
+/// Engine-agnostic split-turn injector for Crucible:
+/// - Appends immutable `system_prefix_block` (Type-2 Map / Personal prefix) AFTER caller's system prompt
+///   so `[Caller System + Map]` KV blocks survive across different questions in the same domain.
+/// - Prepends volatile `turn_context_block` (Type-1 cards / Type-3 feel / private overlay) onto the active
+///   `user` turn and strips echoed volatile tags from prior turns.
+pub fn inject_split_context_into_request(
+    request: &mut Request,
+    system_prefix_block: &str,
+    turn_context_block: &str,
+    legacy_context_block: &str,
+) {
+    let sys_blk = system_prefix_block.trim();
+    let turn_blk = turn_context_block.trim();
+    if sys_blk.is_empty() && turn_blk.is_empty() {
+        inject_context_into_request(request, legacy_context_block);
+        return;
+    }
+    if request.kind == "completion" {
+        let combined = match (sys_blk.is_empty(), turn_blk.is_empty()) {
+            (false, false) => format!("{sys_blk}\n\n{turn_blk}"),
+            (false, true) => sys_blk.to_owned(),
+            (true, false) => turn_blk.to_owned(),
+            (true, true) => return,
+        };
+        if let Value::Str(existing) = &request.prompt {
+            request.prompt = Value::Str(format!("{combined}\n\n{existing}"));
+        }
+        return;
+    }
+    let last_user_idx = request.messages.iter().rposition(|msg| {
+        matches!(msg, Value::Dict(d) if d.get("role").and_then(Value::as_str) == Some("user"))
+    });
+    if let Some(lu) = last_user_idx {
+        for msg in request.messages.iter_mut().take(lu) {
+            if let Value::Dict(d) = msg {
+                if d.get("role").and_then(Value::as_str) == Some("user") {
+                    if let Some(Value::Str(s)) = d.get_mut("content") {
+                        if s.contains("<kittycart_") {
+                            *s = strip_prior_turn_tags(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !sys_blk.is_empty() {
+        let first_is_system = matches!(
+            request.messages.first(),
+            Some(Value::Dict(first)) if first.get("role").and_then(Value::as_str) == Some("system")
+        );
+        if first_is_system {
+            if let Some(Value::Dict(first)) = request.messages.first_mut() {
+                match first.get_mut("content") {
+                    Some(Value::Str(s)) => {
+                        if !s.contains(sys_blk) {
+                            if s.trim().is_empty() {
+                                *s = sys_blk.to_owned();
+                            } else {
+                                let sep = if s.ends_with('\n') { "" } else { "\n\n" };
+                                s.push_str(sep);
+                                s.push_str(sys_blk);
+                            }
+                        }
+                    }
+                    Some(Value::List(parts)) => {
+                        parts.push(Value::Dict(dict! {
+                            "type" => "text",
+                            "text" => format!("\n\n{sys_blk}"),
+                        }));
+                    }
+                    _ => {
+                        first.insert("content".into(), Value::str(sys_blk));
+                    }
+                }
+            }
+        } else {
+            request.messages.insert(
+                0,
+                Value::Dict(dict! {
+                    "role" => "system",
+                    "content" => sys_blk,
+                }),
+            );
+        }
+    }
+    if !turn_blk.is_empty() {
+        if let Some(last_user) = request.messages.iter_mut().rev().find_map(|msg| match msg {
+            Value::Dict(d) if d.get("role").and_then(Value::as_str) == Some("user") => Some(d),
+            _ => None,
+        }) {
+            match last_user.get_mut("content") {
+                Some(Value::Str(s)) => {
+                    let clean = strip_prior_turn_tags(s);
+                    *s = if clean.is_empty() {
+                        turn_blk.to_owned()
+                    } else {
+                        format!("{turn_blk}\n\n{clean}")
+                    };
+                }
+                Some(Value::List(parts)) => {
+                    parts.insert(
+                        0,
+                        Value::Dict(dict! {
+                            "type" => "text",
+                            "text" => format!("{turn_blk}\n\n"),
+                        }),
+                    );
+                }
+                _ => {
+                    last_user.insert("content".into(), Value::str(turn_blk));
+                }
+            }
+        } else {
+            inject_context_into_request(request, turn_blk);
+        }
+    }
 }
 
 /// Inject `[Type 2 Map] + [Public Type 1] + [<kittycart_private_overlay>]` without mutating any
@@ -489,6 +650,8 @@ fn parse_outcome(val: Value) -> Result<RouteOutcome, String> {
     let feel_active = d_val.get("feel_active").is_some_and(Value::truthy);
     let feel_gated_off = d_val.get("feel_gated_off").is_some_and(Value::truthy);
     let feel_tier = get_str(&d_val, "feel_tier").unwrap_or("off").to_owned();
+    let system_prefix_block = get_str(&d_val, "system_prefix_block").unwrap_or_default().to_owned();
+    let turn_context_block = get_str(&d_val, "turn_context_block").unwrap_or_default().to_owned();
     let context_block = get_str(&d_val, "context_block").unwrap_or_default().to_owned();
     let router_us = as_f64(d_val.get("router_microseconds")).unwrap_or(0.0);
     let io_us = as_f64(d_val.get("io_microseconds")).unwrap_or(0.0);
@@ -516,6 +679,8 @@ fn parse_outcome(val: Value) -> Result<RouteOutcome, String> {
         feel_active,
         feel_gated_off,
         feel_tier,
+        system_prefix_block,
+        turn_context_block,
         context_block,
         router_us,
         io_us,
