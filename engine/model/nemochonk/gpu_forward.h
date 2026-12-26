@@ -4,6 +4,7 @@
 #include "ops.h"
 #include "kernels/dsa.h"
 #include "kernels/batch_decode.h"
+#include "../../fitq2/nemochonk_fitq2_bridge.h"
 #include "../../layers/numerics.h"
 #include "../../layers/keyed_noise.h"
 
@@ -246,6 +247,7 @@ inline k::GdpState State(uint8_t* base, int layer, bool snapshot) {
 
 inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* down, float* mid,
                     float* out, int m, bool exact, bool prefill, bool batched=false) {
+  if (fitq2_nemo::TryLaunchFitq2NemoExperts(table, ids, down, mid, out, m, kTop, nullptr)) return;
   const int slots = m*kTop;
   const bool grouped = (prefill || (!batched && m>kMaxVerify)) && !exact;
   if (exact) HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));

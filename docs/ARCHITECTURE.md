@@ -90,6 +90,8 @@ Each module has one row in the table.
 | `engine/gfx1151/` | gfx1151 | 0 | `engine/gfx1151/README.md` | Device helpers, WMMA, sync, pinned memory |
 | `engine/exl3/` | exl3 | 1 | `engine/exl3/README.md` | EXL3 linear op, plans, load support |
 | `engine/exl3/kernels/` | exl3/kernels | 1 | `engine/exl3/kernels/README.md` | EXL3 GEMV and GEMM device code |
+| `engine/fitq2/` | fitq2 | 1 | `engine/fitq2/README.md` | FITQ 2.0 sharded loader, repacker, linear op, NemoChonk arena bridge |
+| `engine/fitq2/kernels/` | fitq2/kernels | 1 | `engine/fitq2/kernels/README.md` | Zero-LDS Wave32 FITQ 2.0 0x6400 GEMV, WMMA, and 128-wide DPP RHT kernels |
 | `engine/layers/` | layers | 2 | `engine/layers/README.md` | GDN, QSA, HC, MoE route, PLE operators |
 | `engine/layers/kernels/` | layers/kernels | 2 | `engine/layers/kernels/README.md` | Prefill GDN, QSA, HC, MoE, vision device code |
 | `engine/model/flashnext/` | model/flashnext | 3 | `engine/model/flashnext/README.md` | Config, weights, tensor names, state layout |

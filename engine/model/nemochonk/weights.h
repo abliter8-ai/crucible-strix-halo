@@ -1,6 +1,8 @@
 #pragma once
 #include "loader.h"
 #include "vision.h"
+#include "../../fitq2/nemochonk_fitq2_bridge.h"
+#include <charconv>
 #include <array>
 #include <cmath>
 #include <deque>
@@ -198,6 +200,10 @@ class Weights {
  public:
   explicit Weights(const std::string& root, int context, bool exact=true, bool vision=false)
       : exact_(exact), vision_(vision) {
+    if (fitq2_rt::IsFitq2CheckpointDir(root)) {
+      InitFitq2Weights(root, context);
+      return;
+    }
     ValidateParams(ReadText(root + "/params.json"));
     auto schema = Schema(vision_);
     auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"),schema);
@@ -277,6 +283,7 @@ class Weights {
   }
   bool Mixed(int group) const { return mixed_[group]; }
   const uint8_t* const* Experts(int group) const {
+    if (fitq2_arena_) return fitq2_arena_->ExpertTableHandle(group);
     return reinterpret_cast<const uint8_t* const*>(tables_.Data()) + group*4*kExperts;
   }
   bool HasVision() const noexcept { return vision_; }
@@ -288,6 +295,372 @@ class Weights {
   kernels::g64::Matrix Q8(const std::string& key) const { return grouped_.at(key).view; }
 #endif
  private:
+ public:
+  bool HasFitq2Experts() const noexcept { return static_cast<bool>(fitq2_arena_); }
+
+ private:
+  static float Fp16BitsToF32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t frac = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+      if (frac != 0) {
+        const float v = std::ldexp(static_cast<float>(frac), -24);
+        return (h & 0x8000u) ? -v : v;
+      }
+      bits = sign;
+    } else if (exp == 31) {
+      bits = sign | 0x7F800000u | (frac << 13);
+    } else {
+      bits = sign | ((exp + 112u) << 23) | (frac << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+  }
+
+  static std::string ResolvePlainFitq2Tensor(const fitq2_rt::Fitq2Checkpoint& ck, const std::string& meg_key) {
+    auto check_pfx = [&](const std::string& rel) -> std::string {
+      if (ck.Has(rel)) return rel;
+      for (const char* pfx : {"model.language_model.", "language_model.model.", "model.", "language_model."}) {
+        const std::string c = std::string(pfx) + rel;
+        if (ck.Has(c)) return c;
+      }
+      return "";
+    };
+    auto resolve_block_sfx = [&](const std::string& base, const std::string& raw_sfx) -> std::string {
+      std::string sfx = raw_sfx;
+      const std::string disc = ".writer.discount.retention_logit";
+      const size_t dpos = sfx.find(disc);
+      if (dpos != std::string::npos) {
+        sfx = sfx.substr(0, dpos) + ".writer.retention_logit" + sfx.substr(dpos + disc.size());
+      }
+      if (sfx.rfind("attention.", 0) == 0) {
+        const std::string rest = sfx.substr(10);
+        if (rest == "w_decay.weight") { if (auto h = check_pfx(base + "mixer.decay_proj.weight"); !h.empty()) return h; }
+        else if (rest == "w_beta.weight") { if (auto h = check_pfx(base + "mixer.beta_proj.weight"); !h.empty()) return h; }
+        else if (rest == "decay.A_log") { if (auto h = check_pfx(base + "mixer.A_log"); !h.empty()) return h; }
+        else if (rest == "decay.dt_bias") { if (auto h = check_pfx(base + "mixer.dt_bias"); !h.empty()) return h; }
+        else if (rest == "wq.weight") { if (auto h = check_pfx(base + "mixer.q_proj.weight"); !h.empty()) return h; }
+        else if (rest == "wk.weight") { if (auto h = check_pfx(base + "mixer.k_proj.weight"); !h.empty()) return h; }
+        else if (rest == "wv.weight") { if (auto h = check_pfx(base + "mixer.v_proj.weight"); !h.empty()) return h; }
+        else if (rest == "wo_gate.weight") { if (auto h = check_pfx(base + "mixer.o_gate_proj.weight"); !h.empty()) return h; }
+        else if (rest == "wo.weight") { if (auto h = check_pfx(base + "mixer.o_proj.weight"); !h.empty()) return h; }
+        else if (rest.rfind("indexer.", 0) == 0) {
+          if (auto h = check_pfx(base + "mixer.indexer_" + rest.substr(8)); !h.empty()) return h;
+          if (auto h = check_pfx(base + "mixer." + rest); !h.empty()) return h;
+        }
+        if (auto h = check_pfx(base + "mixer." + rest); !h.empty()) return h;
+      }
+      if (sfx.rfind("shared_experts.", 0) == 0) {
+        if (auto h = check_pfx(base + "ffn.shared_" + sfx.substr(15)); !h.empty()) return h;
+        if (auto h = check_pfx(base + "ffn." + sfx); !h.empty()) return h;
+      }
+      if (sfx.rfind("ffn.ffn.", 0) == 0) {
+        if (auto h = check_pfx(base + "ffn." + sfx.substr(8)); !h.empty()) return h;
+      }
+      if (sfx.rfind("routed_expert_", 0) == 0 || sfx == "gate.weight" || sfx == "router_biases" || sfx.rfind("shortcut_moe_", 0) == 0) {
+        if (auto h = check_pfx(base + "ffn." + sfx); !h.empty()) return h;
+      }
+      return check_pfx(base + sfx);
+    };
+    const bool is_hf_layout =
+        ck.Has("model.language_model.embed_tokens.weight") ||
+        ck.Has("language_model.model.embed_tokens.weight") ||
+        ck.Has("model.embed_tokens.weight") ||
+        ck.Has("embed_tokens.weight") ||
+        ck.Has("model.language_model.layers.0.mixer.A_log") ||
+        ck.Has("layers.0.mixer.A_log");
+    if (!(is_hf_layout && meg_key.rfind("layers.", 0) == 0)) {
+      if (std::string hit = check_pfx(meg_key); !hit.empty()) return hit;
+    }
+    if (meg_key == "tok_embeddings.weight") {
+      if (std::string hit = check_pfx("embed_tokens.weight"); !hit.empty()) return hit;
+    } else if (meg_key == "output.weight") {
+      if (std::string hit = check_pfx("lm_head.weight"); !hit.empty()) return hit;
+    } else if (meg_key == "mtp_linear.weight") {
+      if (std::string hit = check_pfx("mtp.fc.weight"); !hit.empty()) return hit;
+    } else if (meg_key == "mtp_norm.weight") {
+      if (std::string hit = check_pfx("mtp.norm.weight"); !hit.empty()) return hit;
+    } else if (meg_key == "mtp_norm_e.weight") {
+      if (std::string hit = check_pfx("mtp.pre_fc_norm_embedding.weight"); !hit.empty()) return hit;
+    } else if (meg_key == "mtp_norm_h.weight") {
+      if (std::string hit = check_pfx("mtp.pre_fc_norm_hidden.weight"); !hit.empty()) return hit;
+    } else if (meg_key.rfind("layers.", 0) == 0) {
+      const size_t dot2 = meg_key.find('.', 7);
+      if (dot2 != std::string::npos) {
+        int meg_layer = -1;
+        const auto rc = std::from_chars(meg_key.data() + 7, meg_key.data() + dot2, meg_layer);
+        if (rc.ec == std::errc{} && rc.ptr == meg_key.data() + dot2) {
+          const int hf = fitq2_rt::NemoMegatronSublayerToHfBlock(meg_layer);
+          if (hf >= 0) {
+            const std::string sfx = meg_key.substr(dot2 + 1);
+            if (std::string hit = resolve_block_sfx("layers." + std::to_string(hf) + ".", sfx); !hit.empty()) return hit;
+          }
+        }
+      }
+    } else if (meg_key.rfind("mtp_layers.0.", 0) == 0) {
+      const std::string rest = meg_key.substr(13);
+      if (std::string hit = resolve_block_sfx("mtp.layers.0.", rest); !hit.empty()) return hit;
+      if (std::string hit = check_pfx("mtp." + rest); !hit.empty()) return hit;
+    }
+    return "";
+  }
+
+  uint8_t* AllocExtra(size_t bytes) {
+    fitq2_extra_bufs_.emplace_back(Aligned(std::max<size_t>(bytes, 256)));
+    return fitq2_extra_bufs_.back().Data();
+  }
+
+  void StorePlainTensor(const std::string& key, const void* src, size_t bytes,
+                        bool expand_f16_to_f32 = false, bool src_is_f16 = false) {
+#ifdef __HIPCC__
+    if (expand_f16_to_f32) {
+      const size_t n = bytes / sizeof(uint16_t);
+      std::vector<float> expanded(n);
+      const auto* p16 = reinterpret_cast<const uint16_t*>(src);
+      for (size_t j = 0; j < n; ++j) {
+        expanded[j] = src_is_f16 ? Fp16BitsToF32(p16[j]) : kernels::format::Expand(p16[j]);
+      }
+      uint8_t* dst = AllocExtra(n * sizeof(float));
+      Buffer::Upload(dst, expanded.data(), n * sizeof(float));
+      address_.emplace(key, dst);
+      return;
+    }
+#else
+    (void)expand_f16_to_f32;
+#endif
+    if (src_is_f16) {
+      const size_t n = bytes / sizeof(uint16_t);
+      std::vector<uint16_t> bf(n);
+      const auto* p16 = reinterpret_cast<const uint16_t*>(src);
+      for (size_t j = 0; j < n; ++j) bf[j] = fitq2_rt::F32ToBf16Bits(Fp16BitsToF32(p16[j]));
+      uint8_t* dst = AllocExtra(bytes);
+      Buffer::Upload(dst, bf.data(), bytes);
+      address_.emplace(key, dst);
+      return;
+    }
+    uint8_t* dst = AllocExtra(bytes);
+    Buffer::Upload(dst, src, bytes);
+    address_.emplace(key, dst);
+  }
+
+  static std::vector<uint16_t> LoadLinearBf16FromCk(fitq2_rt::Fitq2Checkpoint& ck, const std::string& stem, int n, int k) {
+    const std::string fstem = fitq2_rt::ResolveNemoChonkFitq2Stem(ck, stem);
+    if (!fstem.empty()) {
+      const auto lin = fitq2_rt::LoadAndValidateFitq2Linear(ck, fstem, /*repack_output_major=*/false);
+      Require(lin.out_features == n && lin.in_features == k, "FITQ2 tensor dimension mismatch");
+      return fitq2_rt::DequantizeFitq2ToUnrotatedBf16(lin);
+    }
+    const std::string wname = ResolvePlainFitq2Tensor(ck, stem + ".weight");
+    Require(!wname.empty(), "missing FITQ2 or plain weight tensor");
+    const auto& ti = ck.Info(wname);
+    Require((ti.dtype == "BF16" || ti.dtype == "F16") && ti.shape == std::vector<int64_t>({n, k}), "unexpected plain linear weight shape");
+    std::vector<uint16_t> bf(static_cast<size_t>(n) * k);
+    const auto* raw16 = reinterpret_cast<const uint16_t*>(ck.Data(wname));
+    if (ti.dtype == "F16") {
+      for (size_t i = 0; i < bf.size(); ++i) bf[i] = fitq2_rt::F32ToBf16Bits(Fp16BitsToF32(raw16[i]));
+    } else {
+      std::memcpy(bf.data(), raw16, bf.size() * sizeof(uint16_t));
+    }
+    const std::string qname = ResolvePlainFitq2Tensor(ck, stem + ".qscale_weight");
+    if (!qname.empty()) {
+      const auto* qs = reinterpret_cast<const float*>(ck.Data(qname));
+      for (size_t i = 0; i < bf.size(); ++i) {
+        const float v = fitq2_rt::Bf16BitsToF32(bf[i]) * qs[i / 32];
+        bf[i] = fitq2_rt::F32ToBf16Bits(v);
+      }
+    }
+    return bf;
+  }
+
+  void InitFitq2Weights(const std::string& root, int context) {
+    fitq2_rt::Fitq2Checkpoint ck(root);
+    ck.PreloadAllShards();
+    const uint64_t need = fitq2_nemo::Fitq2NemoReservationBytes(root, context, vision_);
+#ifdef __HIPCC__
+    size_t available = 0, total = 0;
+    HIP_OK(hipMemGetInfo(&available, &total));
+    if (available < need) throw NemoCapacityError("insufficient GPU memory for this FITQ2 context");
+#else
+    const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    Require(pages > 0 && page > 0 && uint64_t(pages) * page >= need, "insufficient host memory for FITQ2");
+#endif
+    auto schema = Schema(vision_);
+    // Reserve & upload non-linear, non-expert tensors (norms, embeddings, conv1d, router_biases, A_log, dt_bias, wide logits).
+    for (const auto& [name, t] : schema) {
+      if (!t.resident || name.find(".experts.") != std::string::npos || name.ends_with(".qscale_weight")) continue;
+      if (t.dtype == "BF16" && t.shape.size() == 2 && name.ends_with(".weight") &&
+          name != "tok_embeddings.weight" && !schema::IsVisionTensor(name)) {
+        const std::string stem = name.substr(0, name.size() - 7);
+        if (!fitq2_rt::ResolveNemoChonkFitq2Stem(ck, stem).empty()) continue;
+      }
+      const std::string resolved = ResolvePlainFitq2Tensor(ck, name);
+      if (resolved.empty()) {
+        if (name.rfind("layers.", 0) == 0 &&
+            (name.ends_with(".attention.q_conv1d.weight") ||
+             name.ends_with(".attention.k_conv1d.weight") ||
+             name.ends_with(".attention.v_conv1d.weight"))) {
+          const size_t dot2 = name.find('.', 7);
+          const std::string merged_name = name.substr(0, dot2 + 1) + "attention.conv1d.weight";
+          const std::string c_res = ResolvePlainFitq2Tensor(ck, merged_name);
+          if (!c_res.empty()) {
+            size_t cbytes = 0;
+            const uint8_t* cptr = ck.Data(c_res, &cbytes);
+            const size_t q_bytes = size_t(3072) * 4 * sizeof(uint16_t);
+            const size_t k_bytes = size_t(9216) * 4 * sizeof(uint16_t);
+            const size_t v_bytes = size_t(4608) * 4 * sizeof(uint16_t);
+            Require(cbytes == q_bytes + k_bytes + v_bytes, "unexpected merged conv1d size in FITQ2 checkpoint");
+            size_t off = 0, part_bytes = q_bytes;
+            if (name.ends_with(".attention.k_conv1d.weight")) { off = q_bytes; part_bytes = k_bytes; }
+            else if (name.ends_with(".attention.v_conv1d.weight")) { off = q_bytes + k_bytes; part_bytes = v_bytes; }
+            Require(part_bytes == t.Bytes(), "unexpected sliced conv1d size in FITQ2 checkpoint");
+            const bool c_f16 = (ck.Info(c_res).dtype == "F16");
+            StorePlainTensor(name, cptr + off, part_bytes, false, c_f16);
+            continue;
+          }
+        }
+        // Vision tensors on text-only FITQ2 packs or optional tensors fail closed when resident vision=true.
+        Require(!schema::IsVisionTensor(name), "missing vision tensor in FITQ2 checkpoint");
+        continue;
+      }
+      size_t rbytes = 0;
+      const uint8_t* ptr = ck.Data(resolved, &rbytes);
+      Require(rbytes == t.Bytes(), "unexpected plain tensor size in FITQ2 checkpoint");
+      const bool exp_f32 = name.ends_with(".A_log") || name.ends_with(".dt_bias") || name.ends_with("_logit");
+      const bool is_f16 = (ck.Info(resolved).dtype == "F16");
+      StorePlainTensor(name, ptr, rbytes, exp_f32, is_f16);
+    }
+
+#ifdef __HIPCC__
+    if (!exact_) {
+      Buffer source(kStage), error(sizeof(int));
+      error.Zero(sizeof(int));
+      int* bad = reinterpret_cast<int*>(error.Data());
+      uint16_t* wdev = reinterpret_cast<uint16_t*>(source.Data());
+      auto pack_bf16 = [&](const uint16_t* src, kernels::g64::Matrix dst, int first, int rows, int k) {
+        const int step = int((kStage / 2) / k / 64) * 64;
+        for (int i = 0; i < rows; i += step) {
+          const int cur = std::min(rows - i, step);
+          const size_t cnt = size_t(cur) * k;
+          Buffer::Upload(wdev, src + size_t(i) * k, cnt * 2);
+          const size_t off = size_t(first + i) * k;
+          if (dst.bits == 8) {
+            HIP_OK(kernels::g64::Pack<false>(wdev, {dst.values + off, dst.scales + off / 64, cur, k, dst.panel}, bad));
+          } else {
+            auto* extra = dst.values + size_t(dst.n) * k / 2 + off * (dst.bits - 4) / 8;
+            HIP_OK(kernels::g64::PackLow(wdev, {dst.values + off / 2, dst.scales + off / 32, cur, k, false, dst.bits, 0, dst.row_major}, bad, extra));
+          }
+        }
+      };
+      for (size_t i = 0; i < kPattern.size(); ++i) if (kPattern[i] == 'M') {
+        const std::string p = "layers." + std::to_string(i) + ".attention.";
+        auto input = grouped_[p + "input"].AllocateFormat(kernels::kGdpInput, kWidth, 4);
+        int first = 0;
+        for (auto [part, rows] : {std::pair{"wq", 3072}, {"wk", 9216}, {"wv", 4608}, {"wo_gate", 1536}}) {
+          auto bf = LoadLinearBf16FromCk(ck, p + part, rows, kWidth);
+          pack_bf16(bf.data(), input, first, rows, kWidth);
+          first += rows;
+        }
+        auto logits = grouped_[p + "logits"].Allocate(kernels::kGdpLogits, kWidth);
+        auto b_dec = LoadLinearBf16FromCk(ck, p + "w_decay", 24, kWidth);
+        auto b_bet = LoadLinearBf16FromCk(ck, p + "w_beta", 72, kWidth);
+        std::vector<uint16_t> logits_bf;
+        logits_bf.reserve(size_t(96) * kWidth);
+        logits_bf.insert(logits_bf.end(), b_dec.begin(), b_dec.end());
+        logits_bf.insert(logits_bf.end(), b_bet.begin(), b_bet.end());
+        pack_bf16(logits_bf.data(), logits, 0, 96, kWidth);
+      }
+      {
+        auto out_bf = LoadLinearBf16FromCk(ck, "output", kVocab, kWidth);
+        constexpr int high = 65536;
+        auto& head = grouped_["output"];
+        head.Allocate(high, kWidth);
+        head.view.panel = false;
+        pack_bf16(out_bf.data(), head.view, 0, high, kWidth);
+        auto& tail = grouped_["output_tail"];
+        auto view = tail.Allocate(kVocab - high, kWidth, 6);
+        tail.view.row_major = view.row_major = true;
+        pack_bf16(out_bf.data() + size_t(high) * kWidth, view, 0, kVocab - high, kWidth);
+      }
+      for (const auto& [name, t] : schema) {
+        if (t.dtype != "BF16" || t.shape.size() != 2 || t.shape[1] % 64 || !name.ends_with(".weight") ||
+            name == "tok_embeddings.weight" || name == "output.weight" || schema::IsVisionTensor(name) ||
+            name.find(".experts.") != std::string::npos) continue;
+        const std::string key = name.substr(0, name.size() - 7);
+        if (key.find(".attention.") != std::string::npos && key.find(".indexer.") == std::string::npos &&
+            !key.ends_with(".attention.wo")) {
+          // Skip all 6 GDP input/logit projections (wq/wk/wv/wo_gate/w_decay/w_beta already fused into input/logits).
+          const auto dot1 = key.find('.');
+          const auto dot2 = (dot1 != std::string::npos) ? key.find('.', dot1 + 1) : std::string::npos;
+          if (dot1 == 6 && dot2 != std::string::npos) {
+            const int lidx = std::stoi(key.substr(7, dot2 - 7));
+            if (lidx >= 0 && size_t(lidx) < kPattern.size() && kPattern[size_t(lidx)] == 'M') continue;
+          }
+        }
+        const int n = int(t.shape[0]), k = int(t.shape[1]);
+        auto bf = LoadLinearBf16FromCk(ck, key, n, k);
+        int pbits = ProjectionBits(key, n, k);
+        if (pbits < 8 && (n % 32 != 0 || k % 512 != 0)) pbits = 8;
+        auto dst = grouped_[key].AllocateFormat(n, k, pbits);
+        pack_bf16(bf.data(), dst, 0, n, k);
+      }
+      int invalid = 0;
+      Buffer::Fetch(&invalid, bad, sizeof(invalid));
+      Require(!invalid, "invalid FITQ2 packed projection");
+    } else {
+      for (const auto& [name, t] : schema) {
+        if (t.dtype != "BF16" || t.shape.size() != 2 || !name.ends_with(".weight") ||
+            name == "tok_embeddings.weight" || schema::IsVisionTensor(name) ||
+            name.find(".experts.") != std::string::npos) continue;
+        const std::string key = name.substr(0, name.size() - 7);
+        const int n = int(t.shape[0]), k = int(t.shape[1]);
+        auto bf = LoadLinearBf16FromCk(ck, key, n, k);
+        const std::string scale_key = key + ".qscale_weight";
+        if (schema.contains(scale_key)) {
+          Buffer src_b(bf.size() * 2), sc_b(bf.size() / 8), err_b(sizeof(int));
+          err_b.Zero(sizeof(int));
+          std::vector<float> ones(bf.size() / 32, 1.0f);
+          Buffer::Upload(src_b.Data(), bf.data(), bf.size() * 2);
+          Buffer::Upload(sc_b.Data(), ones.data(), ones.size() * sizeof(float));
+          scaled_[key].Load(reinterpret_cast<uint16_t*>(src_b.Data()),
+                            reinterpret_cast<float*>(sc_b.Data()), n, k,
+                            reinterpret_cast<int*>(err_b.Data()));
+        } else if (key == "output" || (k == kWidth && (n == 9216 || n == 4608 || n == kWidth || n == 1536))) {
+          lossless_[key].Load(bf);
+        } else {
+          StorePlainTensor(name, bf.data(), bf.size() * sizeof(uint16_t), false);
+        }
+      }
+    }
+    StackFilters();
+#else
+    for (const auto& [name, t] : schema) {
+      if (t.dtype != "BF16" || t.shape.size() != 2 || !name.ends_with(".weight") ||
+          name == "tok_embeddings.weight" || schema::IsVisionTensor(name) ||
+          name.find(".experts.") != std::string::npos) continue;
+      const std::string key = name.substr(0, name.size() - 7);
+      if (address_.contains(name)) continue;
+      const int n = int(t.shape[0]), k = int(t.shape[1]);
+      auto bf = LoadLinearBf16FromCk(ck, key, n, k);
+      StorePlainTensor(name, bf.data(), bf.size() * sizeof(uint16_t), false);
+      const std::string scale_key = key + ".qscale_weight";
+      if (schema.contains(scale_key) && !address_.contains(scale_key)) {
+        std::vector<float> ones(bf.size() / 32, 1.0f);
+        StorePlainTensor(scale_key, ones.data(), ones.size() * sizeof(float), false);
+      }
+    }
+#endif
+    fitq2_arena_ = std::make_unique<fitq2_nemo::Fitq2NemoArena>();
+    fitq2_arena_->AllocateScratch();
+    int g = 0;
+    for (size_t i = 1; i < kPattern.size(); ++i) {
+      if (kPattern[i] == 'E') fitq2_arena_->LoadMoeGroup(ck, g++, "layers." + std::to_string(i - 1));
+    }
+    fitq2_arena_->LoadMoeGroup(ck, g, "mtp_layers.0");
+  }
+
   const bool exact_;
   const bool vision_;
 #ifdef __HIPCC__
@@ -515,6 +888,8 @@ class Weights {
   std::unordered_map<std::string,uint8_t*> address_;
   Buffer tables_;
   std::array<bool,kMoe+1> mixed_{};
+  std::unique_ptr<fitq2_nemo::Fitq2NemoArena> fitq2_arena_;
+  std::deque<Buffer> fitq2_extra_bufs_;
 };
 
 // Resolve names only while loading. The forward pass uses the same typed

@@ -52,18 +52,61 @@ fn control(id: u32) -> Option<&'static str> {
 }
 
 /// Discovery is cheap. Full layout and tokenizer validation happen before serving.
+pub fn is_fitq2_nano(root: &Path) -> bool {
+    if !root.join("tekken.json").is_file() {
+        return false;
+    }
+    let mut has_fitq2 = root.join("fitq_manifest.json").is_file();
+    if !has_fitq2 {
+        if let Ok(mut idx) = std::fs::File::open(root.join("model.safetensors.index.json")) {
+            let mut buf = vec![0u8; 65536];
+            if let Ok(n) = idx.read(&mut buf) {
+                let s = std::str::from_utf8(&buf[..n]).unwrap_or_default();
+                has_fitq2 = s.contains(".fitq\"") || s.contains(".fitq_srow\"");
+            }
+        }
+    }
+    if !has_fitq2 {
+        return false;
+    }
+    if let Ok(f) = std::fs::File::open(root.join("config.json")) {
+        if let Ok(c) = serde_json::from_reader::<_, serde_json::Value>(f.take(1 << 20)) {
+            let tc = c.get("text_config").unwrap_or(&c);
+            let arch_ok = tc["vocab_size"] == VOCAB
+                && (tc["hidden_size"] == 3072 || tc["dim"] == 3072)
+                && (tc["num_experts"] == 512 || tc["moe"]["num_experts"] == 512
+                    || c["quantization_config"]["codebook"] == "fitq");
+            if arch_ok {
+                return true;
+            }
+        }
+    }
+    if let Ok(f) = std::fs::File::open(root.join("params.json")) {
+        if let Ok(p) = serde_json::from_reader::<_, serde_json::Value>(f.take(1 << 20)) {
+            return p["dim"] == 3072 && p["n_layers"] == 72 && p["vocab_size"] == VOCAB && p["moe"]["num_experts"] == 512;
+        }
+    }
+    false
+}
+
 pub fn is_nano(root: &Path) -> bool {
     if !root.join("tekken.json").is_file() {
         return false;
     }
-    let Ok(f) = std::fs::File::open(root.join("params.json")) else { return false };
-    let Ok(p) = serde_json::from_reader::<_, serde_json::Value>(f.take(1 << 20)) else { return false };
-    p["dim"] == 3072
-        && p["n_layers"] == 72
-        && p["vocab_size"] == VOCAB
-        && p["gdp"]["num_householder"] == 3
-        && p["moe"]["num_experts"] == 512
-        && p["converted"]["PackMxfp4RoutedExperts"] == true
+    if let Ok(f) = std::fs::File::open(root.join("params.json")) {
+        if let Ok(p) = serde_json::from_reader::<_, serde_json::Value>(f.take(1 << 20)) {
+            if p["dim"] == 3072
+                && p["n_layers"] == 72
+                && p["vocab_size"] == VOCAB
+                && p["gdp"]["num_householder"] == 3
+                && p["moe"]["num_experts"] == 512
+                && p["converted"]["PackMxfp4RoutedExperts"] == true
+            {
+                return true;
+            }
+        }
+    }
+    is_fitq2_nano(root)
 }
 
 #[derive(Deserialize)]
@@ -190,3 +233,53 @@ impl Tekken {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
+
+pub fn fitq2_unique_shard_bytes(root: &Path) -> std::result::Result<u64, String> {
+    let tekken = root.join("tekken.json");
+    let tmeta = std::fs::metadata(&tekken).map_err(|_| "NemoChonk FITQ2: missing tekken.json".to_string())?;
+    if !tmeta.is_file() || tmeta.len() == 0 || tmeta.len() > (64 << 20) {
+        return Err("NemoChonk FITQ2: invalid tekken.json".into());
+    }
+    let idx_path = root.join("model.safetensors.index.json");
+    if idx_path.is_file() {
+        let raw = std::fs::read(&idx_path).map_err(|_| "NemoChonk FITQ2: cannot read index".to_string())?;
+        let parsed: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|_| "NemoChonk FITQ2: invalid index json".to_string())?;
+        let wm = parsed["weight_map"].as_object()
+            .ok_or_else(|| "NemoChonk FITQ2: missing weight_map".to_string())?;
+        let mut uniq = std::collections::BTreeSet::<String>::new();
+        for v in wm.values() {
+            let name = v.as_str().ok_or_else(|| "NemoChonk FITQ2: invalid shard name".to_string())?;
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+                return Err("NemoChonk FITQ2: unsafe shard path in index".into());
+            }
+            uniq.insert(name.to_string());
+        }
+        let mut total = 0u64;
+        for shard in uniq {
+            let sm = std::fs::metadata(root.join(&shard))
+                .map_err(|_| format!("NemoChonk FITQ2: missing shard {shard}"))?;
+            if !sm.is_file() || sm.len() < 8 {
+                return Err(format!("NemoChonk FITQ2: incomplete shard {shard}"));
+            }
+            total = total.checked_add(sm.len()).ok_or("NemoChonk FITQ2: size overflow")?;
+        }
+        return Ok(total);
+    }
+    let single = root.join("model.safetensors");
+    let sm = std::fs::metadata(&single).map_err(|_| "NemoChonk FITQ2: missing shard".to_string())?;
+    Ok(sm.len())
+}
+
+pub fn fitq2_has_vision_tensors(root: &Path) -> bool {
+    let idx = root.join("model.safetensors.index.json");
+    if let Ok(raw) = std::fs::read(&idx) {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            if let Some(wm) = v["weight_map"].as_object() {
+                return wm.keys().any(|k| k.contains("vision_encoder.patch_conv"));
+            }
+        }
+    }
+    false
+}
+

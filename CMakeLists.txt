@@ -912,6 +912,7 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" LINK_DEPENDS "${NEMO_MAP}")
 
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
+add_hip_tu(crucible_fitq2_kernels engine/fitq2/fitq2_kernels_tu.hip FITQ2_KERNELS_OBJ -x hip)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
 foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode tree vision)
@@ -938,7 +939,7 @@ foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode tree vision)
 endforeach()
 add_custom_target(nemochonk_gpu_tests DEPENDS ${NEMO_GPU_TESTS})
 # The scalar HIP operators above are parity controls. Only the fused TU runs in the plugin.
-set(NEMO_OBJECTS "${NEMO_FORWARD}")
+set(NEMO_OBJECTS "${NEMO_FORWARD}" "${FITQ2_KERNELS_OBJ}")
 set(NEMO_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_nemochonk.so")
 add_custom_command(OUTPUT "${NEMO_SO}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
@@ -947,7 +948,7 @@ add_custom_command(OUTPUT "${NEMO_SO}"
           -Wl,--start-group "$<TARGET_FILE:crucible_host>" "$<TARGET_FILE:crucible_constraint>"
           "$<TARGET_FILE:crucible_xgr_core>" -Wl,--end-group "-Wl,--version-script=${NEMO_MAP}" -Wl,-z,defs
           ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_SO}"
-  DEPENDS nemochonk_entry crucible_c_api crucible_host crucible_constraint crucible_xgr_core "${NEMO_MAP}" ${NEMO_OBJECTS}
+  DEPENDS nemochonk_entry crucible_c_api crucible_host crucible_constraint crucible_xgr_core crucible_fitq2_kernels "${NEMO_MAP}" ${NEMO_OBJECTS}
           $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>
   COMMAND_EXPAND_LISTS VERBATIM)
 add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
@@ -964,7 +965,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv)
             -Wl,--start-group "$<TARGET_FILE:crucible_host>" "$<TARGET_FILE:crucible_constraint>"
             "$<TARGET_FILE:crucible_xgr_core>" -Wl,--end-group
             ${CRUCIBLE_LINK_RPATH} -pthread -o "${NEMO_CHECK}"
-    DEPENDS nemochonk_${unit}_driver nemochonk_entry crucible_c_api crucible_host crucible_constraint crucible_xgr_core ${NEMO_OBJECTS}
+    DEPENDS nemochonk_${unit}_driver nemochonk_entry crucible_c_api crucible_host crucible_constraint crucible_xgr_core crucible_fitq2_kernels ${NEMO_OBJECTS}
             $<TARGET_OBJECTS:nemochonk_${unit}_driver> $<TARGET_OBJECTS:nemochonk_entry>
             $<TARGET_OBJECTS:crucible_c_api>
     COMMAND_EXPAND_LISTS VERBATIM)

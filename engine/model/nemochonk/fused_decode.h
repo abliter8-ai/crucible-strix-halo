@@ -225,6 +225,11 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertProjection(Expe
 
 template<bool Down>
 inline void ProjectExperts(ExpertGrid e,Projection p,const float* x,int rows,bool mixed) {
+  if (fitq2_nemo::IsRegisteredFitq2TableHandle(e.table)) {
+    fitq2_nemo::TryLaunchFitq2NemoExpertStep(e.table, Down, e.ids, e.x, e.y, rows, kTop, nullptr);
+    HIP_OK(k::g64::Project<true>(p.w, x, p.y, rows, false, rows > 6));
+    return;
+  }
   DecodeWidth(rows,[&]<int R>() {
     constexpr int waves=k::linear::kWaves, blocks=(Down ? kLatent : kInner)/(waves*2);
     const int extra=Waves<R>(p)/waves;

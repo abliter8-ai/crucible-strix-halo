@@ -3,7 +3,7 @@
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
 use super::options::Args;
 use super::uma_fit::{reserve_mib_for_class, HostMemory, MemoryClass};
-pub use crucible_chat::nemochonk::is_nano;
+pub use crucible_chat::nemochonk::{is_fitq2_nano as is_fitq2_checkpoint, is_nano};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
@@ -53,7 +53,13 @@ fn check_prefix(root: &Path, name: &str, length: u64, prefix: u64, digest: &str)
     Ok(())
 }
 
+use crucible_chat::nemochonk::{fitq2_unique_shard_bytes, fitq2_has_vision_tensors};
+
 pub fn check_snapshot(root: &Path) -> Result<(), String> {
+    if is_fitq2_checkpoint(root) {
+        let _ = fitq2_unique_shard_bytes(root)?;
+        return Ok(());
+    }
     for (name, len, sha) in [
         ("params.json", 3908, "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297"),
         ("tekken.json", 33_528_416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"),
@@ -429,14 +435,42 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         }
         mode => mode,
     };
-    let (streams, device, vision, vision_degraded) = match explicit_streams {
-        Some(s) => {
-            let (dev, vis, deg) = admit_for_vision_mode(host, ctx, s, resume, reserve, cache, mode)?;
-            (s, dev, vis, deg)
+    let (streams, device, vision, vision_degraded) = if is_fitq2_checkpoint(root) {
+        check_snapshot(root)?;
+        let shard_w = fitq2_unique_shard_bytes(root)?;
+        let has_vis = fitq2_has_vision_tensors(root);
+        let vis = match mode {
+            super::options::VisionMode::On => {
+                if !has_vis { return Err("NemoChonk FITQ2: --vision requested but vision tower is absent".into()); }
+                true
+            }
+            super::options::VisionMode::Off => false,
+            super::options::VisionMode::Auto => has_vis,
+        };
+        let s = explicit_streams.unwrap_or_else(|| default_streams_for_class(host.class));
+        let extra_vis = if vis { VISION_WORKSPACE } else { 0 };
+        let peer = if s > 1 { (s as u64 - 1) * (272 * MIB) + if resume { s as u64 * 32 * MIB } else { 0 } } else { 0 };
+        let dev = shard_w + extra_vis + POINTERS + WORKSPACE + (1280 * MIB)
+            + (DSA_ROWS + 4) * ctx as u64 + 64 * MIB + s as u64 * PAGE_BUDGET_BYTES
+            + s as u64 * (64 * ctx as u64 + MIB) + peer;
+        let need = dev + (cache + reserve) as u64 * MIB;
+        let avail = host.mem_available_kb.and_then(|kb| kb.checked_mul(1024))
+            .ok_or_else(|| "NemoChonk FITQ2: cannot determine available UMA memory".to_string())?;
+        if need > avail {
+            return Err(format!("NemoChonk FITQ2 UMA memory fit refused: need {need} B > available {avail} B"));
         }
-        None => auto_fit_streams(host, ctx, resume, reserve, cache, mode)?,
+        (s, dev, vis, false)
+    } else {
+        let out = match explicit_streams {
+            Some(s) => {
+                let (dev, vis, deg) = admit_for_vision_mode(host, ctx, s, resume, reserve, cache, mode)?;
+                (s, dev, vis, deg)
+            }
+            None => auto_fit_streams(host, ctx, resume, reserve, cache, mode)?,
+        };
+        check_snapshot(root)?;
+        out
     };
-    check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
 }
 

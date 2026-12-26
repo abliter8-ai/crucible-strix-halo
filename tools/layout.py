@@ -24,6 +24,7 @@ SOURCE_SUFFIXES = ('.h', '.hpp', '.hip', '.inc', '.cpp', '.cc', '.c', '.cuh')
 RANKS = {
     'gfx1151': 0,
     'exl3': 1, 'exl3/kernels': 1,
+    'fitq2': 1, 'fitq2/kernels': 1,
     'layers': 2, 'layers/kernels': 2,
     'model/flashnext': 3,
     'model/inkling2': 3,
@@ -43,7 +44,8 @@ RANKS = {
 # image and state digests use SHA-256 (design decision, Oct 10).
 LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/model/inkling2/geometry.h',
                     'engine/model/glm5next/geometry.h', 'engine/model/deepseekv41/geometry.h',
-                    'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h'})
+                    'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h',
+                    'engine/fitq2/fitq2_swar.h'})
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 
 

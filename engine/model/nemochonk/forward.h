@@ -434,7 +434,10 @@ class Network final : public Model {
   }
   bool AblateRequestMode() const override { return ablation_active_ && ablate_request_mode_; }
   void SetAblate(bool on) override { slot_->ablate = on; }
-  int PassRows() const override { return exact_ ? kExactChunk : kChunk; }
+  int PassRows() const override {
+    if (w_.HasFitq2Experts()) return fitq2_nemo::Fitq2NemoArena::kNemoMaxChunk;
+    return exact_ ? kExactChunk : kChunk;
+  }
   void Reset() override {
     if (!kv_slab_.Allocated()) Configure(1, false);
     slot_->live.Zero(kBank);
@@ -1204,9 +1207,14 @@ class Network final : public Model {
 #else
     for (int i=0;i<m;++i) {
       Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,w.bias);
-      Experts(a_->expert_mid,a_->down+i*kLatent,table,table+kExperts,a_->indices,kTop,kInner,kLatent,true);
-      Ops::Activate(a_->expert_mid,kTop*kInner,true);
-      Experts(a_->expert_out,a_->expert_mid,table+2*kExperts,table+3*kExperts,a_->indices,kTop,kLatent,kInner,false);
+      if (fitq2_nemo::FindRegisteredFitq2Group(table)) {
+        fitq2_nemo::RunFitq2NemoExpertsCpu(table, a_->indices, a_->down+i*kLatent,
+                                           a_->expert_mid, a_->expert_out, kTop);
+      } else {
+        Experts(a_->expert_mid,a_->down+i*kLatent,table,table+kExperts,a_->indices,kTop,kInner,kLatent,true);
+        Ops::Activate(a_->expert_mid,kTop*kInner,true);
+        Experts(a_->expert_out,a_->expert_mid,table+2*kExperts,table+3*kExperts,a_->indices,kTop,kLatent,kInner,false);
+      }
       Ops::Mix(a_->mixture+i*kLatent,a_->expert_out,a_->weights,kLatent);
     }
 #endif

@@ -516,3 +516,11 @@ engine/model/nemochonk/kernels/panel.h	engine/model/nemochonk/kernels/panel.h	mo
 engine/model/nemochonk/kernels/prefill.h	engine/model/nemochonk/kernels/prefill.h	model/nemochonk/kernels	Grouped MXFP4 routed expert prefill planning and GEMM.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/tiled.h	engine/model/nemochonk/kernels/tiled.h	model/nemochonk/kernels	Unified tiled decode and prefill projection entry points.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/tree_layout.h	engine/model/nemochonk/kernels/tree_layout.h	model/nemochonk/kernels	Parent and depth mapping for speculative verification.	Tests: tests/nemochonk/test_tree.hip.
+engine/fitq2/fitq2_swar.h	engine/fitq2/fitq2_swar.h	fitq2	Portable SWAR decode leaf and WHT128 helpers for 16 FITQ 2.0 codes.	Config/decode leaf exception (stdlib only).
+engine/fitq2/fitq2_safetensors.h	engine/fitq2/fitq2_safetensors.h	fitq2	Bounded sharded FITQ 2.0 safetensors validator, output-major repacker, and HF/Megatron mapper.	IP-609 FITQ 2.0 Crucible overlay.
+engine/fitq2/fitq2.h	engine/fitq2/fitq2.h	fitq2	Public Rank-1 FITQ 2.0 linear & grouped-MoE execution interface.	IP-609 FITQ 2.0 Crucible overlay.
+engine/fitq2/fitq2_kernels_tu.hip	engine/fitq2/fitq2_kernels_tu.hip	fitq2	Standalone gfx1151 modular HIP translation unit for FITQ 2.0 GEMV/WMMA/MoE kernels.	MODULAR_BUILD=1 TU.
+engine/fitq2/nemochonk_fitq2_bridge.h	engine/fitq2/nemochonk_fitq2_bridge.h	fitq2	Compressed UMA NemoChonk 28+1 MoE expert arena and safe handle registry.	IP-609 FITQ 2.0 Crucible overlay.
+engine/fitq2/kernels/fitq2_types.h	engine/fitq2/kernels/fitq2_types.h	fitq2/kernels	Shared tile layout enum and host/device FP16/BF16 IEEE-754 helpers.	IP-609 FITQ 2.0 Crucible overlay.
+engine/fitq2/kernels/fitq2_gemv.h	engine/fitq2/kernels/fitq2_gemv.h	fitq2/kernels	Zero-LDS Wave32 0x6400 centered FP16 and INT8 sudot4 GEMV + DPP WHT128 kernels.	IP-609 FITQ 2.0 Crucible overlay.
+engine/fitq2/kernels/fitq2_wmma.h	engine/fitq2/kernels/fitq2_wmma.h	fitq2/kernels	Zero-LDS Wave32 FP16 and IU8 16x16x16 WMMA kernels for prefill/verify.	IP-609 FITQ 2.0 Crucible overlay.
