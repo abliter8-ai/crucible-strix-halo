@@ -116,10 +116,16 @@ template <int CodeId>
 void ProjectFitq2(Hy4DeviceLinear w, int rows, int x_pitch, int splits, bool packed, bool paired,
                   Hy4LinearScratch s, float* y, int out_stride, Hy4Stream stream) {
   if (packed) {
-    if (rows >= 64) {
-      constexpr int kCols = 4;
-      const dim3 grid(((w.out_dim >> 4) + kCols - 1) / kCols, (rows + 127) / 128);
-      Hy4Fitq2SharedPrefillWmmaKernel<CodeId, kCols><<<grid, 128, 0, stream>>>(w, s.xh, x_pitch, rows, y, out_stride);
+    if (rows > 128) {
+      constexpr int kWaves = 8, kCols = 4;
+      const dim3 grid(((w.out_dim >> 4) + kCols - 1) / kCols, (rows + kWaves * 32 - 1) / (kWaves * 32));
+      Hy4Fitq2SharedPrefillWmmaKernel<CodeId, kWaves, kCols><<<grid, kWaves * 32, 0, stream>>>(
+          w, s.xh, x_pitch, rows, y, out_stride);
+    } else if (rows >= 64) {
+      constexpr int kWaves = 4, kCols = 4;
+      const dim3 grid(((w.out_dim >> 4) + kCols - 1) / kCols, (rows + kWaves * 32 - 1) / (kWaves * 32));
+      Hy4Fitq2SharedPrefillWmmaKernel<CodeId, kWaves, kCols><<<grid, kWaves * 32, 0, stream>>>(
+          w, s.xh, x_pitch, rows, y, out_stride);
     } else {
       constexpr int rn = 2, rm = 2;
       const dim3 grid(((w.out_dim >> 4) + 4 * rn - 1) / (4 * rn), (rows + 16 * rm - 1) / (16 * rm));
@@ -167,7 +173,7 @@ int Fitq2LinearSplits(const Hy4DeviceLinear& w, int rows, uint64_t partial_bytes
 }
 
 void Fitq2Linear(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
-                 Hy4LinearScratch s, bool exact, bool paired, Hy4Stream stream) {
+                 Hy4LinearScratch s, bool exact, bool paired, Hy4Stream stream, bool skip_input_rot = false) {
   if (!w.fitq2_code_id || !w.tiles || !w.in_scale || !w.out_scale || w.in_dim % 128 || w.out_dim % 16)
     throw std::invalid_argument("Hy4.1: invalid FITQ 2.0 projection");
   const uint64_t input_bytes = uint64_t(rows) * w.in_dim * sizeof(uint16_t);
@@ -175,9 +181,21 @@ void Fitq2Linear(const Hy4DeviceLinear& w, const float* x, int rows, int stride,
     throw std::invalid_argument("Hy4.1: invalid FITQ 2.0 scratch extent");
   const bool packed = !exact && !paired && rows >= 16;
   const bool use_shared_wmma = packed && rows >= 64;
-  const int x_pitch = (packed && !use_shared_wmma) ? Hy4ScratchPitch(rows, w.in_dim / 16, 32, s.xh_bytes) : w.in_dim;
-  Hy4Fitq2InputKernel<<<dim3((w.in_dim + 1023) / 1024, rows), 256, 0, stream>>>(
-      x, stride, w.in_scale, w.in_dim, x_pitch, packed && !use_shared_wmma, s.xh);
+  // Pad power-of-two/512-multiple x_pitch by +16 halfs (+32 B) to eliminate 16-way L1/L2 cache-set thrashing!
+  const int shared_pitch = ((w.in_dim % 512 == 0) && (uint64_t(rows) * uint64_t(w.in_dim + 16) * sizeof(uint16_t) <= s.xh_bytes))
+                               ? (w.in_dim + 16)
+                               : w.in_dim;
+  const int x_pitch = use_shared_wmma ? shared_pitch
+                                      : (packed ? Hy4ScratchPitch(rows, w.in_dim / 16, 32, s.xh_bytes) : w.in_dim);
+  if (!skip_input_rot) {
+    if (use_shared_wmma) {
+      Hy4Fitq2InputKernel<true><<<dim3((w.in_dim + 1023) / 1024, rows), 256, 0, stream>>>(
+          x, stride, w.in_scale, w.in_dim, x_pitch, false, s.xh);
+    } else {
+      Hy4Fitq2InputKernel<false><<<dim3((w.in_dim + 1023) / 1024, rows), 256, 0, stream>>>(
+          x, stride, w.in_scale, w.in_dim, x_pitch, packed, s.xh);
+    }
+  }
   if (exact) {
     Hy4Fitq2ExactGemvKernel<<<dim3((w.logical_out + 127) / 128, rows), 128, 0, stream>>>(
         w, s.xh, x_pitch, y, out_stride);
@@ -196,12 +214,12 @@ void Fitq2Linear(const Hy4DeviceLinear& w, const float* x, int rows, int stride,
 }
 
 void Linear(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
-            Hy4LinearScratch s, bool exact, bool paired, Hy4Stream stream) {
+            Hy4LinearScratch s, bool exact, bool paired, Hy4Stream stream, bool skip_input_rot = false) {
   if (!x || !y || rows <= 0 || rows > kMaxPrefillLaunchRows || w.in_dim <= 0 || w.in_dim > kVocab ||
       w.out_dim <= 0 || w.out_dim > kVocab || w.logical_out <= 0 || w.logical_out > w.out_dim ||
       stride < w.in_dim || out_stride < w.logical_out)
     throw std::invalid_argument("Hy4.1: invalid input, output or projection stride");
-  if (w.fitq2_code_id) Fitq2Linear(w, x, rows, stride, y, out_stride, s, exact, paired, stream);
+  if (w.fitq2_code_id) Fitq2Linear(w, x, rows, stride, y, out_stride, s, exact, paired, stream, skip_input_rot);
   else if (w.exl3_k) PackedLinear(w, x, rows, stride, y, out_stride, s, exact, paired, stream);
   else DenseLinear(w, x, rows, stride, y, out_stride, s, exact, stream);
   HIP_OK(hipGetLastError());
@@ -214,7 +232,7 @@ void RunHy4DeviceLinearTu(const Hy4DeviceLinear& w, const float* x, int rows, in
 }
 
 void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, int stride, float* dst,
-                        int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p) {
+                        int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p, bool skip_input_rot) {
   if (!src || !dst || rows <= 0 || stride < w.in_dim || out_stride < w.logical_out)
     throw std::invalid_argument("Hy4.1: invalid target projection");
   const bool decode = !p.exact_mode && p.DecodeMath();
@@ -224,7 +242,7 @@ void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, in
     const int n = std::min(tile, rows - first);
     const bool pair = wide && n > kVerifyRows;
     Linear(w, src + size_t(first) * stride, n, stride, dst + size_t(first) * out_stride, out_stride,
-           scratch, p.exact_mode, pair, p.stream);
+           scratch, p.exact_mode, pair, p.stream, skip_input_rot && first == 0 && n == rows);
     first += n;
   }
 }
@@ -253,11 +271,46 @@ void Project(const Hy4Pass& p, const Hy4DeviceLinear& w, Hy4Region input, Hy4Reg
                      Hy4Stride(output), Hy4Scratch(p), p);
 }
 
-void FeedForward(const Hy4DeviceMlp& mlp, const Hy4Pass& p, Hy4Region gate, Hy4Region up, Hy4Region dst) {
+void FeedForward(const Hy4DeviceMlp& mlp, const Hy4Pass& p, Hy4Region gate, Hy4Region up, Hy4Region dst,
+                 bool input_prerotated = false) {
   const int rows = PassRows(p);
   const int width = mlp.gate.logical_out;
   if (width != mlp.up.logical_out || width != mlp.down.in_dim || gate.stride_bytes != up.stride_bytes)
     throw std::invalid_argument("Hy4.1: inconsistent MLP widths");
+  const bool fast_fitq2 = !p.exact_mode && !p.DecodeMath() && rows >= 64 &&
+                          mlp.gate.fitq2_code_id && mlp.up.fitq2_code_id && mlp.down.fitq2_code_id &&
+                          mlp.gate.in_scale == mlp.up.in_scale;
+  if (fast_fitq2) {
+    auto s = Hy4Scratch(p);
+    Fitq2Linear(mlp.gate, Hy4Ptr(p, p.workspace.layout.normalized), rows, Hy4Stride(p.workspace.layout.normalized),
+                Hy4Ptr(p, gate), Hy4Stride(gate), s, false, false, p.stream, input_prerotated);
+    Fitq2Linear(mlp.up, Hy4Ptr(p, p.workspace.layout.normalized), rows, Hy4Stride(p.workspace.layout.normalized),
+                Hy4Ptr(p, up), Hy4Stride(up), s, false, false, p.stream, true);
+    const int sw_pitch = ((width % 512 == 0) && (uint64_t(rows) * uint64_t(width + 16) * sizeof(uint16_t) <= s.xh_bytes))
+                             ? (width + 16)
+                             : width;
+    Hy4Fitq2SwiGluInputKernel<<<dim3((width + 1023) / 1024, rows), 256, 0, p.stream>>>(
+        Hy4Ptr(p, gate), Hy4Ptr(p, up), Hy4Stride(gate), mlp.down.in_scale, width, sw_pitch, s.xh);
+    HIP_OK(hipGetLastError());
+    Fitq2Linear(mlp.down, Hy4Ptr(p, gate), rows, Hy4Stride(gate),
+                Hy4Ptr(p, dst), Hy4Stride(dst), s, false, false, p.stream, true);
+    HIP_OK(hipGetLastError());
+    return;
+  }
+  const bool decode_share_rot = !p.exact_mode && p.DecodeMath() && rows <= kVerifyRows &&
+                                mlp.gate.fitq2_code_id && mlp.up.fitq2_code_id &&
+                                mlp.gate.in_scale == mlp.up.in_scale;
+  if (decode_share_rot) {
+    RunHy4TargetLinear(mlp.gate, Hy4Ptr(p, p.workspace.layout.normalized), rows, Hy4Stride(p.workspace.layout.normalized),
+                       Hy4Ptr(p, gate), Hy4Stride(gate), Hy4Scratch(p), p, input_prerotated);
+    RunHy4TargetLinear(mlp.up, Hy4Ptr(p, p.workspace.layout.normalized), rows, Hy4Stride(p.workspace.layout.normalized),
+                       Hy4Ptr(p, up), Hy4Stride(up), Hy4Scratch(p), p, true);
+    Hy4DenseSwiGluKernel<<<dim3((width + 255) / 256, rows), 256, 0, p.stream>>>(
+        Hy4Ptr(p, gate), Hy4Ptr(p, up), Hy4Stride(gate), width);
+    HIP_OK(hipGetLastError());
+    Project(p, mlp.down, gate, dst);
+    return;
+  }
   Project(p, mlp.gate, p.workspace.layout.normalized, gate);
   Project(p, mlp.up, p.workspace.layout.normalized, up);
   Hy4DenseSwiGluKernel<<<dim3((width + 255) / 256, rows), 256, 0, p.stream>>>(
@@ -292,6 +345,19 @@ void RunHy4IhcPreTu(const Hy4DeviceIhc& hc, const uint16_t* norm, bool head, con
   const int stride = Hy4Stride(l.streams);
   auto* part = Hy4Ptr(p, l.linear_partial);
   if (!hc.fn || !hc.base || !hc.scale || !norm) throw std::invalid_argument("Hy4.1: missing iHC pre weights");
+  if (!p.exact_mode && !p.DecodeMath() && rows >= kHy4FlashMinRows) {
+    if (head) {
+      Hy4IhcFusedPreKernel<4, 1 + kHcMult><<<(rows + 3) / 4, 256, 0, p.stream>>>(
+          x, stride, rows, hc.fn, hc.base, hc.scale, norm, nullptr,
+          Hy4Ptr(p, l.normalized), Hy4Stride(l.normalized));
+    } else {
+      Hy4IhcFusedPreKernel<4, 1 + 2 * kHcMult><<<(rows + 3) / 4, 256, 0, p.stream>>>(
+          x, stride, rows, hc.fn, hc.base, hc.scale, norm, Hy4Ptr(p, l.post),
+          Hy4Ptr(p, l.normalized), Hy4Stride(l.normalized));
+    }
+    HIP_OK(hipGetLastError());
+    return;
+  }
   if (p.exact_mode) Hy4IhcOrderedKernel<<<rows, 32, 0, p.stream>>>(x, stride, hc.fn, cols, part);
   else if (rows == 1) Hy4IhcProjectTileKernel<1><<<dim3(cols, 1, splits), 256, 0, p.stream>>>(
       x, stride, rows, hc.fn, splits, part);
@@ -518,9 +584,9 @@ void Fitq2Experts(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
     return;
   }
 
-  // Grouped prefill WMMA path (v3 winner: <=124 VGPRs, 320 B LDS, 0 PackLatent copy, 0 moe_up traffic):
+  // 1-wave register-only grouped prefill WMMA + deterministic FP16 down combine (halves down DRAM traffic)!
   auto* x_lat = Hy4Ptr<uint16_t>(p, l.linear_in);
-  Hy4Fitq2InputKernel<<<dim3((kLatentMoe + 1023) / 1024, rows), 256, 0, p.stream>>>(
+  Hy4Fitq2InputKernel<true><<<dim3((kLatentMoe + 1023) / 1024, rows), 256, 0, p.stream>>>(
       latent, Hy4Stride(l.latent), k1536_scale, kLatentMoe, kLatentMoe, false, x_lat);
 
   constexpr int H_gu = 64;
@@ -532,33 +598,33 @@ void Fitq2Experts(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
   RouteTile* tiles = reinterpret_cast<RouteTile*>(order + routes);
   Hy4GroupRoutesKernel<<<1, 256, 0, p.stream>>>(ids, routes, H_gu, order, tiles, cap_gu);
 
-  const int pitch = Hy4ScratchPitch(routes, kLatentMoe / 16, 32, l.linear_partial.bytes);
-  auto* packed = (pitch != routes) ? Hy4Ptr<uint16_t>(p, l.linear_partial) : Hy4Ptr<uint16_t>(p, l.moe_packed);
-  ExpertJob j{moe.experts, ids, order, tiles, routes, pitch, Projection::Down,
-              packed, nullptr, down, latent, Hy4Stride(l.latent), gate, up};
-  const dim3 gu_grid(kLatentMoe / 64, cap_gu);
+  auto* act_rot = Hy4Ptr<uint16_t>(p, l.moe_packed);
+  ExpertJob j{moe.experts, ids, order, tiles, routes, routes, Projection::Down,
+              act_rot, nullptr, down, latent, Hy4Stride(l.latent), gate, up};
+  const dim3 gu_grid(kLatentMoe / 32, cap_gu);
   switch (gu_code) {
-    case fitq2::CODE_FQ2P5: Hy4Fitq2MoeGateUpWmmaKernel<fitq2::CODE_FQ2P5, H_gu><<<gu_grid, 128, 0, p.stream>>>(j, x_lat, rows); break;
-    case fitq2::CODE_FQ3:   Hy4Fitq2MoeGateUpWmmaKernel<fitq2::CODE_FQ3, H_gu><<<gu_grid, 128, 0, p.stream>>>(j, x_lat, rows); break;
-    case fitq2::CODE_FQ3P5: Hy4Fitq2MoeGateUpWmmaKernel<fitq2::CODE_FQ3P5, H_gu><<<gu_grid, 128, 0, p.stream>>>(j, x_lat, rows); break;
-    case fitq2::CODE_FQ4:   Hy4Fitq2MoeGateUpWmmaKernel<fitq2::CODE_FQ4, H_gu><<<gu_grid, 128, 0, p.stream>>>(j, x_lat, rows); break;
+    case fitq2::CODE_FQ2P5: Hy4Fitq2MoePrefillKernel<fitq2::CODE_FQ2P5, false, 4, 4><<<gu_grid, 32, 0, p.stream>>>(j, x_lat); break;
+    case fitq2::CODE_FQ3:   Hy4Fitq2MoePrefillKernel<fitq2::CODE_FQ3,   false, 4, 4><<<gu_grid, 32, 0, p.stream>>>(j, x_lat); break;
+    case fitq2::CODE_FQ3P5: Hy4Fitq2MoePrefillKernel<fitq2::CODE_FQ3P5, false, 4, 4><<<gu_grid, 32, 0, p.stream>>>(j, x_lat); break;
+    case fitq2::CODE_FQ4:   Hy4Fitq2MoePrefillKernel<fitq2::CODE_FQ4,   false, 4, 4><<<gu_grid, 32, 0, p.stream>>>(j, x_lat); break;
     default: throw std::invalid_argument("Hy4.1: unsupported FITQ 2.0 MoE gate_up WMMA code_id");
   }
 
-  const int pack_blocks = (routes * kLatentMoe) / 1024;
-  Hy4Fitq2PackDownKernel<false, true><<<pack_blocks, 256, 0, p.stream>>>(j, k1536_scale);
+  // Contiguous FP16 grouped act -> rotated FP16 (0,2,1,3) in l.moe_packed
+  Hy4Fitq2MoeRotateGroupedKernel<<<dim3(kLatentMoe / 512, routes), 128, 0, p.stream>>>(
+      reinterpret_cast<const uint16_t*>(gate), k1536_scale, act_rot, routes);
 
-  const dim3 dn_grid(kLatentMoe / 128, cap_gu);
+  // Down: deterministic FP16 write into down + vectorized FP16->FP32 latent combine (2x less DRAM!)
+  const dim3 dn_grid(kLatentMoe / 64, cap_gu);
   switch (dn_code) {
-    case fitq2::CODE_FQ2P5: Hy4Fitq2MoeWmmaKernel<fitq2::CODE_FQ2P5, H_gu><<<dn_grid, 128, 0, p.stream>>>(j); break;
-    case fitq2::CODE_FQ3:   Hy4Fitq2MoeWmmaKernel<fitq2::CODE_FQ3, H_gu><<<dn_grid, 128, 0, p.stream>>>(j); break;
-    case fitq2::CODE_FQ3P5: Hy4Fitq2MoeWmmaKernel<fitq2::CODE_FQ3P5, H_gu><<<dn_grid, 128, 0, p.stream>>>(j); break;
-    case fitq2::CODE_FQ4:   Hy4Fitq2MoeWmmaKernel<fitq2::CODE_FQ4, H_gu><<<dn_grid, 128, 0, p.stream>>>(j); break;
+    case fitq2::CODE_FQ2P5: Hy4Fitq2MoePrefillKernel<fitq2::CODE_FQ2P5, true, 4, 4><<<dn_grid, 32, 0, p.stream>>>(j, act_rot); break;
+    case fitq2::CODE_FQ3:   Hy4Fitq2MoePrefillKernel<fitq2::CODE_FQ3,   true, 4, 4><<<dn_grid, 32, 0, p.stream>>>(j, act_rot); break;
+    case fitq2::CODE_FQ3P5: Hy4Fitq2MoePrefillKernel<fitq2::CODE_FQ3P5, true, 4, 4><<<dn_grid, 32, 0, p.stream>>>(j, act_rot); break;
+    case fitq2::CODE_FQ4:   Hy4Fitq2MoePrefillKernel<fitq2::CODE_FQ4,   true, 4, 4><<<dn_grid, 32, 0, p.stream>>>(j, act_rot); break;
     default: throw std::invalid_argument("Hy4.1: unsupported FITQ 2.0 MoE down WMMA code_id");
   }
-
-  Hy4MoeLatentCombineKernel<<<dim3(kLatentMoe / 256, rows), 256, 0, p.stream>>>(
-      down, Hy4Ptr(p, l.route_weights), latent, Hy4Stride(l.latent));
+  Hy4Fitq2MoeLatentCombineFp16Kernel<<<dim3((kLatentMoe / 4 + 255) / 256, rows), 256, 0, p.stream>>>(
+      reinterpret_cast<const uint16_t*>(down), Hy4Ptr(p, l.route_weights), latent, Hy4Stride(l.latent));
   HIP_OK(hipGetLastError());
 }
 
@@ -572,7 +638,15 @@ void RunHy4LatentMoeTu(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
   Hy4MoeGateSigmoidTop16Kernel<<<rows, 32, 0, p.stream>>>(Hy4Ptr(p, l.router_scores), moe.correction_bias,
       Hy4Ptr<int>(p, l.route_ids), Hy4Ptr(p, l.route_weights));
   HIP_OK(hipGetLastError());
+  const bool share_norm_rot = !p.exact_mode &&
+                              (!p.DecodeMath() ? (rows >= 64) : (rows <= kVerifyRows)) &&
+                              moe.reduce.fitq2_code_id && moe.shared.gate.fitq2_code_id &&
+                              moe.reduce.in_scale == moe.shared.gate.in_scale;
   Project(p, moe.reduce, l.normalized, l.latent);
+  if (share_norm_rot) {
+    // s.xh still holds rotated l.normalized (0,2,1,3); run shared MLP now to reuse it with ZERO extra rotation!
+    FeedForward(moe.shared, p, l.moe_gate, l.moe_up, l.shared, true);
+  }
   if (moe.uniform_fitq2[0] && moe.uniform_fitq2[1] && moe.uniform_fitq2[2]) Fitq2Experts(moe, p);
   else if (p.exact_mode) Experts<0>(moe, p);
   else if (rows == 1) Experts<1>(moe, p);
@@ -580,7 +654,7 @@ void RunHy4LatentMoeTu(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
   else if (rows < kHy4WideRouteRows) Experts<32>(moe, p);
   else Experts<128>(moe, p);
   Project(p, moe.expand, l.latent, l.branch);
-  FeedForward(moe.shared, p, l.moe_gate, l.moe_up, l.shared);
+  if (!share_norm_rot) FeedForward(moe.shared, p, l.moe_gate, l.moe_up, l.shared, false);
 }
 
 namespace {
@@ -648,11 +722,16 @@ void RunHy4LayerTu(const Hy4DeviceWeights& w, int layer, const Hy4PrefillPolicy&
   RunHy4IhcPreTu(l.hc_attn, a.input_norm_bf16, false, p);
   RunHy4MlaProjectTu(a, layer, freq, p);
   if (sparse) RunHy4CompressedIndexerTu(l.indexer, kSparseSource[layer], freq, p);
-  if (policy.expanded_flash && !p.exact_mode && !p.verify && p.batch.rows >= kHy4FlashMinRows)
-    RunHy4MlaFlashTu(a, layer, p);
-  else RunHy4MlaAbsorbedTu(a, layer, p);
+  bool fused_o_xh = false;
+  if (policy.expanded_flash && !p.exact_mode && !p.verify && p.batch.rows >= kHy4FlashMinRows) {
+    CheckSequence(p);
+    fused_o_xh = LaunchHy4MlaFlash(a, layer, p, true);
+  } else {
+    RunHy4MlaAbsorbedTu(a, layer, p);
+  }
   if (!sparse) RunHy4CommitSwaRingTu(kSwaRing[layer], p);
-  RunHy4MlaOutputTu(a, layer, p);
+  PassRows(p);
+  LaunchHy4MlaOutput(a, layer, p, fused_o_xh);
   RunHy4IhcPostTu(a.post_norm_bf16, false, p);
   RunHy4IhcPreTu(l.hc_mlp, l.mlp_norm_bf16, false, p);
   if (layer == 0) RunHy4DenseMlpTu(l.dense, p);

@@ -107,6 +107,12 @@ struct Fitq2BindContext {
   std::array<float, kKvLora> signs_k512{};
 };
 
+inline uint16_t Fitq2F32ToBf16Bits(float v) {
+  uint32_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
 inline std::vector<uint16_t> DequantUnrotateKvb(const uint8_t* raw_streams, const uint16_t* s_row,
                                                 int out_dim, int32_t code_id,
                                                 const std::array<float, kKvLora>& signs_k512) {
@@ -143,7 +149,7 @@ inline std::vector<uint16_t> DequantUnrotateKvb(const uint8_t* raw_streams, cons
           float* seg = &block[f][128 * b];
           fitq2::hadamard128_f32(seg);
           for (int i = 0; i < 128; ++i)
-            dst[128 * b + i] = exl3_host::F32ToHalfBits(seg[i] * signs_k512[128 * b + i]);
+            dst[128 * b + i] = Fitq2F32ToBf16Bits(seg[i] * signs_k512[128 * b + i]);
         }
       }
     }
@@ -498,7 +504,7 @@ class Binder {
     Hy4DeviceLinear l{kKvLora, out, out};
     const size_t dense_bytes = size_t(out) * kKvLora * sizeof(uint16_t);
     if constexpr (Sink::kMeasure) {
-      l.weight_f16 = static_cast<const uint16_t*>(sink_.Put(dense_bytes));
+      l.weight_bf16 = static_cast<const uint16_t*>(sink_.Put(dense_bytes));
       return l;
     }
     std::vector<uint8_t> raw_streams(st_bytes);
@@ -506,7 +512,7 @@ class Binder {
     std::vector<uint16_t> s_row(static_cast<size_t>(out));
     ck_.ReadBytes(srow_key, s_row.data(), s_row.size() * sizeof(uint16_t));
     auto dense = DequantUnrotateKvb(raw_streams.data(), s_row.data(), out, code_id, fitq2_->signs_k512);
-    l.weight_f16 = static_cast<const uint16_t*>(sink_.Put(dense_bytes, dense.data()));
+    l.weight_bf16 = static_cast<const uint16_t*>(sink_.Put(dense_bytes, dense.data()));
     return l;
   }
 

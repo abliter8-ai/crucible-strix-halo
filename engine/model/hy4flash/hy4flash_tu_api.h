@@ -44,7 +44,7 @@ void RunHy4DeviceLinearTu(const Hy4DeviceLinear& linear, const float* src, int r
 
 // Keep decode projections on GEMV even when two verification groups fit.
 void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, int stride, float* dst,
-                        int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p);
+                        int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p, bool skip_input_rot = false);
 
 // Embed initializes all four streams. iHC pre writes normalized and post;
 // post applies the output norm to branch (+ shared) before the residual add.

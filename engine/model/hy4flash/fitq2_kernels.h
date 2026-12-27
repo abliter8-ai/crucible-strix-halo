@@ -19,42 +19,54 @@ struct Fitq2Traits<fitq2::CODE_FQ2P5> {
   using Dec = fitq2::DecFq2p5;
   static constexpr int kWords = 20;
   static constexpr int kCentreX2 = 45;
+  static constexpr float kCentre = 22.5f;
   static constexpr uint32_t kUnitBits = 0x3E05617Au;
+  static constexpr uint32_t kL = 32, kKs = 10, kWc = 20, kFine = 0, kNibs = 3, kSc = 1, kDelta = 0;
 };
 template <>
 struct Fitq2Traits<fitq2::CODE_FQ3> {
   using Dec = fitq2::DecFq3;
   static constexpr int kWords = 24;
   static constexpr int kCentreX2 = 38;
+  static constexpr float kCentre = 19.0f;
   static constexpr uint32_t kUnitBits = 0x3E18A01Cu;
+  static constexpr uint32_t kL = 32, kKs = 8, kWc = 16, kFine = 1, kNibs = 2, kSc = 1, kDelta = 8;
 };
 template <>
 struct Fitq2Traits<fitq2::CODE_FQ3P5> {
   using Dec = fitq2::DecFq3p5;
   static constexpr int kWords = 28;
   static constexpr int kCentreX2 = 42;
+  static constexpr float kCentre = 21.0f;
   static constexpr uint32_t kUnitBits = 0x3E14F4B8u;
+  static constexpr uint32_t kL = 24, kKs = 6, kWc = 12, kFine = 2, kNibs = 2, kSc = 1, kDelta = 4;
 };
 template <>
 struct Fitq2Traits<fitq2::CODE_FQ4> {
   using Dec = fitq2::DecFq4;
   static constexpr int kWords = 32;
   static constexpr int kCentreX2 = 57;
+  static constexpr float kCentre = 28.5f;
   static constexpr uint32_t kUnitBits = 0x3DF62ACFu;
+  static constexpr uint32_t kL = 32, kKs = 8, kWc = 16, kFine = 2, kNibs = 3, kSc = 1, kDelta = 4;
 };
 template <>
 struct Fitq2Traits<fitq2::CODE_FQ5> {
   using Dec = fitq2::DecFq5;
   static constexpr int kWords = 40;
   static constexpr int kCentreX2 = 229;
+  static constexpr float kCentre = 114.5f;
   static constexpr uint32_t kUnitBits = 0x3D073D59u;
+  static constexpr uint32_t kL = 32, kKs = 8, kWc = 16, kFine = 3, kNibs = 3, kSc = 4, kDelta = 7;
 };
 template <>
 struct Fitq2Traits<fitq2::CODE_FQ6> {
   using Dec = fitq2::DecFq6;
   static constexpr int kWords = 48;
   static constexpr int kCentreX2 = 240;
+  static constexpr float kCentre = 120.0f;
   static constexpr uint32_t kUnitBits = 0x3D116618u;
+  static constexpr uint32_t kL = 32, kKs = 8, kWc = 16, kFine = 4, kNibs = 4, kSc = 3, kDelta = 4;
 };
 
 using Fitq2F16x2 = _Float16 __attribute__((ext_vector_type(2)));
@@ -135,7 +147,184 @@ struct Fitq2SingleTileReg {
   }
 };
 
-// Pure-FP32 input sign flip + 128-point FWHT + 1/sqrt(128) -> FP16.
+template <typename T>
+__device__ __forceinline__ T Fitq2ReadAt(const void* base, uint32_t bytes) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm("" : "+v"(bytes));
+#endif
+  return *reinterpret_cast<const T*>(static_cast<const char*>(base) + size_t(bytes));
+}
+
+struct Fitq2StepState {
+  uint32_t w_prev, w_cur, sh, k0, k1;
+  uint32_t f_idx0, f_sh0, f_m0, f_idx1, f_sh1, f_m1;
+};
+
+template <int CodeId>
+__device__ __forceinline__ Fitq2StepState Fitq2PrepareStep(uint32_t t) {
+  using Tr = Fitq2Traits<CodeId>;
+  const uint32_t end = Tr::kKs * (t + 1u);
+  const uint32_t w = (end - 1u) >> 5u;
+  const uint32_t w_prev = (w > 0u) ? (w - 1u) : (Tr::kWc - 1u);
+  const uint32_t sh = ((w + 1u) << 5u) - end;
+  const uint32_t k0 = fitq2::k0_mul(int(t & 3u));
+  const uint32_t k1 = fitq2::k1_mul(int(t & 3u));
+  uint32_t idx0 = Tr::kWc, sh0 = 0u, m0 = 0u, idx1 = Tr::kWc, sh1 = 0u, m1 = 0u;
+  if constexpr (Tr::kFine == 1u) {
+    idx0 = Tr::kWc + (t >> 3u);
+    sh0 = t & 7u;
+    m0 = 0x01010101u;
+  } else if constexpr (Tr::kFine == 2u) {
+    idx0 = Tr::kWc + (t >> 2u);
+    sh0 = (t & 3u) << 1u;
+    m0 = 0x03030303u;
+  } else if constexpr (Tr::kFine == 3u) {
+    const uint32_t base = Tr::kWc + 3u * (t >> 3u);
+    const uint32_t s = t & 7u;
+    if (s < 6u) {
+      idx0 = base + (s >> 1u);
+      sh0 = (s & 1u) ? 3u : 0u;
+      m0 = 0x07070707u;
+    } else if (s == 6u) {
+      idx0 = base;
+      sh0 = 6u;
+      m0 = 0x03030303u;
+      idx1 = base + 1u;
+      sh1 = 4u;
+      m1 = 0x04040404u;
+    } else {
+      idx0 = base + 1u;
+      sh0 = 7u;
+      m0 = 0x01010101u;
+      idx1 = base + 2u;
+      sh1 = 5u;
+      m1 = 0x06060606u;
+    }
+  } else if constexpr (Tr::kFine == 4u) {
+    idx0 = Tr::kWc + (t >> 1u);
+    sh0 = (t & 1u) << 2u;
+    m0 = 0x0F0F0F0Fu;
+  }
+  return {w_prev, w, sh, k0, k1, idx0, sh0, m0, idx1, sh1, m1};
+}
+
+template <int CodeId>
+__device__ __forceinline__ uint32_t Fitq2Decode4U8(uint32_t x, uint32_t fine, const Fitq2StepState& st) {
+  using Tr = Fitq2Traits<CodeId>;
+  if constexpr (Tr::kL < 32u) x &= (0xFFFFFFFFu >> (32u - Tr::kL));
+  const uint32_t p = x * st.k0;
+  uint32_t c = (p & 0x0F0F0F0Fu) + ((p >> 4u) & 0x0F0F0F0Fu);
+  if constexpr (Tr::kNibs >= 3u) {
+    const uint32_t q = x * st.k1;
+    c += q & 0x0F0F0F0Fu;
+    if constexpr (Tr::kNibs == 4u) c += (q >> 4u) & 0x0F0F0F0Fu;
+  }
+  if constexpr (Tr::kFine == 0u) return c;
+  return Tr::kSc * c + Tr::kDelta * fine;
+}
+
+// Direct per-lane register-only FITQ 2.0 tile reader (ZERO wt_lds, ZERO wave barriers!).
+// Lane l loads only its own 3..6 uint32 words from L1, software-pipelined across K-steps,
+// and unpacks bytes [0,1,2,3] -> FP16 [0,2,1,3] minus centre in a single 0x60006000 + shift add.
+template <int CodeId, int kCols>
+struct Fitq2TileReader {
+  using Tr = Fitq2Traits<CodeId>;
+  static constexpr uint32_t kFineWords = (Tr::kFine == 0u) ? 0u : ((Tr::kFine == 3u) ? 3u : 1u);
+  static constexpr uint32_t kLoadWords = 3u + kFineWords;
+  struct Words { uint32_t v[kLoadWords]; };
+
+  Fitq2StepState step0, step1;
+  uint32_t at[kLoadWords];
+  Words cur[kCols]{};
+  const uint32_t* col_ptr[kCols];
+  size_t tk_stride;
+  uint32_t left;
+  Fitq2F16x2 shift;
+  bool same_word, split;
+
+  __device__ __forceinline__ Fitq2TileReader(
+      const uint32_t* const (&ptrs)[kCols], size_t stride_u32, uint32_t tiles)
+      : step0(Fitq2PrepareStep<CodeId>((threadIdx.x & 15u) * 4u + ((threadIdx.x >> 4u) & 1u) * 2u)),
+        step1(Fitq2PrepareStep<CodeId>((threadIdx.x & 15u) * 4u + ((threadIdx.x >> 4u) & 1u) * 2u + 1u)),
+        tk_stride(stride_u32), left(tiles) {
+#pragma unroll
+    for (int j = 0; j < kCols; ++j) col_ptr[j] = ptrs[j];
+    const _Float16 s = static_cast<_Float16>(-512.0f - Tr::kCentre);
+    shift = Fitq2F16x2{s, s};
+    same_word = (step0.w_cur == step1.w_cur);
+    split = (step0.f_m1 != 0u);
+    at[0] = 4u * (same_word ? step1.w_prev : step0.w_prev);
+    at[1] = 4u * step1.w_prev;
+    at[2] = 4u * step1.w_cur;
+    if constexpr (kFineWords > 0u) at[3] = 4u * step0.f_idx0;
+    if constexpr (kFineWords == 3u) {
+      at[4] = 4u * (split ? step0.f_idx1 : step0.f_idx0);
+      at[5] = 4u * (step1.f_m1 != 0u ? step1.f_idx1 : step1.f_idx0);
+    }
+    if (left > 0u) Load(cur);
+  }
+
+  __device__ __forceinline__ void Load(Words (&words)[kCols]) const {
+#pragma unroll
+    for (int j = 0; j < kCols; ++j) {
+#pragma unroll
+      for (uint32_t i = 0u; i < kLoadWords; ++i)
+        words[j].v[i] = Fitq2ReadAt<uint32_t>(col_ptr[j], at[i]);
+    }
+  }
+
+  __device__ __forceinline__ uint2 ToFp16_0213(uint32_t c) const {
+    const Fitq2F16x2 even = __builtin_bit_cast(Fitq2F16x2, ((c << 1u) & 0x01FE01FEu) | 0x60006000u) + shift;
+    const Fitq2F16x2 odd  = __builtin_bit_cast(Fitq2F16x2, ((c >> 7u) & 0x01FE01FEu) | 0x60006000u) + shift;
+    return make_uint2(__builtin_bit_cast(uint32_t, even), __builtin_bit_cast(uint32_t, odd));
+  }
+
+  __device__ __forceinline__ void NextHalf(uint4 (&out)[kCols]) {
+    Words ahead[kCols]{};
+#pragma unroll
+    for (int j = 0; j < kCols; ++j) col_ptr[j] += tk_stride;
+    if (--left > 0u) Load(ahead);
+#pragma unroll
+    for (int j = 0; j < kCols; ++j) {
+      const uint32_t* w = cur[j].v;
+      uint32_t f0 = 0u, f1 = 0u;
+      if constexpr (kFineWords == 1u) {
+        f0 = (w[3] >> step0.f_sh0) & step0.f_m0;
+        f1 = (w[3] >> step1.f_sh0) & step1.f_m0;
+      } else if constexpr (kFineWords == 3u) {
+        f0 = ((w[3] >> step0.f_sh0) & step0.f_m0) | ((w[4] >> step0.f_sh1) & step0.f_m1);
+        f1 = (((split ? w[4] : w[3]) >> step1.f_sh0) & step1.f_m0) | ((w[5] >> step1.f_sh1) & step1.f_m1);
+      }
+      const uint32_t x0 = __builtin_amdgcn_alignbit(w[0], same_word ? w[2] : w[1], step0.sh);
+      const uint32_t x1 = __builtin_amdgcn_alignbit(w[1], w[2], step1.sh);
+      const uint2 a = ToFp16_0213(Fitq2Decode4U8<CodeId>(x0, f0, step0));
+      const uint2 b = ToFp16_0213(Fitq2Decode4U8<CodeId>(x1, f1, step1));
+      out[j] = make_uint4(a.x, a.y, b.x, b.y);
+      cur[j] = ahead[j];
+    }
+  }
+
+  __device__ __forceinline__ void NextFull(GemmH16 (&out)[kCols]) {
+    const bool upper = (threadIdx.x & 16u) != 0u;
+    uint4 own[kCols];
+    NextHalf(own);
+#pragma unroll
+    for (int j = 0; j < kCols; ++j) {
+      const uint32_t v[4] = {own[j].x, own[j].y, own[j].z, own[j].w};
+      uint32_t bw[8];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t other = Fitq2SwapWaveHalves(v[i]);
+        bw[i] = upper ? other : v[i];
+        bw[i + 4] = upper ? v[i] : other;
+      }
+      out[j] = __builtin_bit_cast(GemmH16, bw);
+    }
+  }
+};
+
+// Pure-FP32 input sign flip + 128-point FWHT + 1/sqrt(128) -> FP16 (optionally in 0,2,1,3 packed channel order).
+template <bool Perm0213 = false>
 __global__ void __launch_bounds__(256) Hy4Fitq2InputKernel(
     const float* __restrict__ src, int stride, const uint16_t* __restrict__ scale,
     int width, int x_pitch, bool packed, uint16_t* __restrict__ dst) {
@@ -147,12 +336,54 @@ __global__ void __launch_bounds__(256) Hy4Fitq2InputKernel(
     v[i] = src[size_t(row) * stride + col + i] * Fp16ToFloat(scale[col + i]);
   Wht128Dpp(v);
   const int index = packed ? (col / 16 * x_pitch + row) * 16 + col % 16 : row * x_pitch + col;
+  uint16_t h[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     float scaled = v[i] * kHadNorm;
     asm volatile("" : "+v"(scaled));
-    dst[index + i] = __half_as_ushort(__float2half_rn(scaled));
+    h[i] = __half_as_ushort(__float2half_rn(scaled));
   }
+  if constexpr (Perm0213) {
+    dst[index + 0] = h[0];
+    dst[index + 1] = h[2];
+    dst[index + 2] = h[1];
+    dst[index + 3] = h[3];
+  } else {
+    dst[index + 0] = h[0];
+    dst[index + 1] = h[1];
+    dst[index + 2] = h[2];
+    dst[index + 3] = h[3];
+  }
+}
+
+// Fused Dense/Shared SwiGLU + sign flip + 128-pt FWHT -> FP16 (0,2,1,3 order):
+// Skips FP32 SwiGLU writeback + re-read completely before down_proj!
+__global__ void __launch_bounds__(256) Hy4Fitq2SwiGluInputKernel(
+    const float* __restrict__ gate, const float* __restrict__ up, int stride,
+    const uint16_t* __restrict__ scale, int width, int x_pitch, uint16_t* __restrict__ dst) {
+  const int col = (blockIdx.x * 256 + threadIdx.x) * 4, row = blockIdx.y;
+  if (col >= width) return;
+  float v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float g = gate[size_t(row) * stride + col + i];
+    const float u = up[size_t(row) * stride + col + i];
+    const float sw = (g / (1.f + expf(-g))) * u;
+    v[i] = sw * Fp16ToFloat(scale[col + i]);
+  }
+  Wht128Dpp(v);
+  const int index = row * x_pitch + col;
+  uint16_t h[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float scaled = v[i] * kHadNorm;
+    asm volatile("" : "+v"(scaled));
+    h[i] = __half_as_ushort(__float2half_rn(scaled));
+  }
+  dst[index + 0] = h[0];
+  dst[index + 1] = h[2];
+  dst[index + 2] = h[1];
+  dst[index + 3] = h[3];
 }
 
 __global__ void __launch_bounds__(256) Hy4Fitq2OutputKernel(
@@ -326,19 +557,17 @@ __global__ void __launch_bounds__(256) Hy4Fitq2FastGemvKernel(
   }
 }
 
-// Cooperative 4-wave weight-sharing Prefill WMMA (128 x 64 output tile per block):
-// All 4 waves share kCols=4 column tiles (64 cols) and own 4 disjoint 32-row strips (128 rows total).
-// Wave s decodes tk = phase*4 + s into double-buffered LDS s_w (16 KiB), so every decoded weight
-// feeds 128 rows (8 WMMAs/decode, 4 WMMAs/afrag, 1 barrier per 4 K-tiles, ~105 VGPRs, 0 spills!).
-template <int CodeId, int kCols = 4>
-__global__ void __launch_bounds__(128) Hy4Fitq2SharedPrefillWmmaKernel(
+// Cooperative 4/8-wave register-unpacked weight-sharing Prefill WMMA:
+// kWaves=8 (256x64 tile, 32 KiB LDS): 16 WMMAs per weight decode, ZERO wt_lds, ZERO wave barriers!
+// kWaves=4 (128x64 tile, 16 KiB LDS): 8 WMMAs per weight decode, ZERO wt_lds, ZERO wave barriers!
+// Reads xh in (0,2,1,3) packed channel order produced by Hy4Fitq2InputKernel<true>.
+template <int CodeId, int kWaves = 8, int kCols = 4>
+__global__ void __launch_bounds__(kWaves * 32) Hy4Fitq2SharedPrefillWmmaKernel(
     Hy4DeviceLinear w, const uint16_t* __restrict__ xh, int x_pitch, int rows,
     float* __restrict__ dst, int out_stride) {
   using Tr = Fitq2Traits<CodeId>;
-  constexpr int kWaves = 4;
-  constexpr int kBlocks = 2;  // 32 rows per wave -> 128 rows per block
+  constexpr int kBlocks = 2;  // 32 rows per wave -> 256 (kWaves=8) or 128 (kWaves=4) rows per block
   alignas(16) __shared__ uint4 s_w[2][kWaves][kCols][16][2];
-  alignas(16) __shared__ uint32_t wt_lds[kWaves][Tr::kWords];
 
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int lane = threadIdx.x & 31, row = lane & 15, half = lane >> 4;
@@ -348,50 +577,29 @@ __global__ void __launch_bounds__(128) Hy4Fitq2SharedPrefillWmmaKernel(
   const int phases = (k_tiles + kWaves - 1) / kWaves;
   if (tn0 >= n_tiles) return;
 
-  const uint32_t tile_bytes = uint32_t(Tr::kWords) * sizeof(uint32_t);
-  const uint32_t col_bytes = uint32_t(k_tiles) * tile_bytes;
-  __amdgpu_buffer_rsrc_t wrs[kCols];
+  const uint32_t* ptrs[kCols];
 #pragma unroll
   for (int j = 0; j < kCols; ++j) {
     const int tn = min(tn0 + j, n_tiles - 1);
-    wrs[j] = StreamRsrc(w.tiles + size_t(tn) * k_tiles * Tr::kWords, col_bytes);
+    ptrs[j] = w.tiles + (size_t(tn) * k_tiles + size_t(wave)) * Tr::kWords;
   }
+  const uint32_t my_tiles = (k_tiles > wave) ? uint32_t((k_tiles - wave + kWaves - 1) / kWaves) : 0u;
+  Fitq2TileReader<CodeId, kCols> reader(ptrs, size_t(kWaves) * Tr::kWords, my_tiles);
 
   auto decode_phase = [&](int phase) {
-    const int tk = phase * kWaves + wave;
-    if (tk >= k_tiles) return;
-    const uint32_t off = uint32_t(tk) * tile_bytes;
-    uint32_t* wt = wt_lds[wave];
+    if (phase * kWaves + wave >= k_tiles) return;
+    uint4 out[kCols];
+    reader.NextHalf(out);
 #pragma unroll
-    for (int j = 0; j < kCols; j += 2) {
-      Fitq2SingleTileReg<Tr::kWords> r0, r1;
-      r0.Load(wrs[j], off, lane);
-      r1.Load(wrs[j + 1], off, lane);
-      r0.Store(wt, lane);
-      GemmWaveSync();
-      uint32_t a0, a1, u0, u1, u2, u3;
-      Tr::Dec::decode_half(wt, row, half, a0, a1);
-      Fitq2UnpackCenteredF16x2<Tr::kCentreX2>(a0, u0, u1);
-      Fitq2UnpackCenteredF16x2<Tr::kCentreX2>(a1, u2, u3);
-      s_w[phase & 1][wave][j][row][half] = make_uint4(u0, u1, u2, u3);
-      GemmWaveSync();
-      r1.Store(wt, lane);
-      GemmWaveSync();
-      Tr::Dec::decode_half(wt, row, half, a0, a1);
-      Fitq2UnpackCenteredF16x2<Tr::kCentreX2>(a0, u0, u1);
-      Fitq2UnpackCenteredF16x2<Tr::kCentreX2>(a1, u2, u3);
-      s_w[phase & 1][wave][j + 1][row][half] = make_uint4(u0, u1, u2, u3);
-      GemmWaveSync();
-    }
+    for (int j = 0; j < kCols; ++j) s_w[phase & 1][wave][j][row][half] = out[j];
   };
 
-  const uint32_t xbytes = uint32_t(rows) * uint32_t(x_pitch) * sizeof(uint16_t);
-  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(xh), xbytes);
+  const uint16_t* xbase = xh + size_t(blockIdx.y * kWaves * 16 * kBlocks) * x_pitch;
   uint32_t xo[kBlocks];
 #pragma unroll
   for (int b = 0; b < kBlocks; ++b) {
-    const int r = m0 + 16 * b + row;
-    xo[b] = (r < rows) ? (uint32_t(r) * uint32_t(x_pitch) * 2u) : xbytes;
+    const int r = min(m0 + 16 * b + row, rows - 1);
+    xo[b] = uint32_t(r - blockIdx.y * kWaves * 16 * kBlocks) * uint32_t(x_pitch) * 2u;
   }
 
   GemmF8 acc[kBlocks][kCols]{};
@@ -400,23 +608,35 @@ __global__ void __launch_bounds__(128) Hy4Fitq2SharedPrefillWmmaKernel(
     GemmGroupSync();
     if (phase + 1 < phases) decode_phase(phase + 1);
     if (m0 < rows) {
+      const bool full_phase = (phase + 1 < phases) || ((k_tiles & (kWaves - 1)) == 0);
+      const int s_end = full_phase ? kWaves : (k_tiles - phase * kWaves);
+      GemmH16 xs[kBlocks];
 #pragma unroll
-      for (int s = 0; s < kWaves; ++s) {
-        const int tk = phase * kWaves + s;
-        if (tk >= k_tiles) break;
-        GemmH16 xs[kBlocks];
+      for (int b = 0; b < kBlocks; ++b)
+        xs[b] = Fitq2ReadAt<GemmH16>(xbase + size_t(phase * kWaves) * 16, xo[b]);
+      for (int s = 0; s < s_end; ++s) {
+        GemmH16 xs_next[kBlocks];
+        if (s + 1 < s_end) {
 #pragma unroll
-        for (int b = 0; b < kBlocks; ++b) xs[b] = GemmAFragment<false>(xrs, xo[b], tk, nullptr, 0, 32);
+          for (int b = 0; b < kBlocks; ++b)
+            xs_next[b] = Fitq2ReadAt<GemmH16>(xbase + size_t(phase * kWaves + s + 1) * 16, xo[b]);
+        }
+        GemmH16 bw[kCols];
 #pragma unroll
         for (int j = 0; j < kCols; ++j) {
           const uint4 lo = s_w[phase & 1][s][j][row][0];
           const uint4 hi = s_w[phase & 1][s][j][row][1];
-          const uint32_t bw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-          const GemmH16 bfrag = __builtin_bit_cast(GemmH16, bw);
-#pragma unroll
-          for (int b = 0; b < kBlocks; ++b)
-            acc[b][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xs[b], bfrag, acc[b][j]);
+          const uint32_t raw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+          bw[j] = __builtin_bit_cast(GemmH16, raw);
         }
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) {
+#pragma unroll
+          for (int j = 0; j < kCols; ++j)
+            acc[b][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xs[b], bw[j], acc[b][j]);
+        }
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) xs[b] = xs_next[b];
       }
     }
   }
@@ -805,208 +1025,149 @@ __global__ void __launch_bounds__(256) Hy4Fitq2MoeDownFastGemvKernel(ExpertJob j
   }
 }
 
-// Prefill MoE: pack latent into expert-ordered WMMA layout [kLatentMoe/16, pitch, 16] ONCE for gate + up!
-__global__ void __launch_bounds__(256) Hy4Fitq2PackLatentWmmaKernel(
-    ExpertJob j, const uint16_t* __restrict__ in_scale) {
-  const int wave = blockIdx.x * 8 + (threadIdx.x >> 5), row = wave / (kLatentMoe / 128);
-  if (row >= j.routes) return;
-  const int slot = j.RouteIndex(row);
-  const int d = (wave % (kLatentMoe / 128)) * 128 + (threadIdx.x & 31) * 4;
+// Contiguous grouped FP16 -> rotated FP16 (0,2,1,3) for MoE Down prefill (vectorized 64-bit loads/stores).
+__global__ void __launch_bounds__(128) Hy4Fitq2MoeRotateGroupedKernel(
+    const uint16_t* __restrict__ act_grouped, const uint16_t* __restrict__ in_scale,
+    uint16_t* __restrict__ dst_rot, int routes) {
+  const int row = blockIdx.y;
+  if (row >= routes) return;
+  const int d = blockIdx.x * 512 + threadIdx.x * 4;
+  const size_t off = size_t(row) * kLatentMoe + d;
+  const uint2 a_raw = *reinterpret_cast<const uint2*>(act_grouped + off);
+  const uint2 s_raw = *reinterpret_cast<const uint2*>(in_scale + d);
   float v[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i)
-    v[i] = j.latent[size_t(slot / kTopK) * j.latent_stride + d + i] * Fp16ToFloat(in_scale[d + i]);
+  v[0] = Hy4Half(uint16_t(a_raw.x)) * Fp16ToFloat(uint16_t(s_raw.x));
+  v[1] = Hy4Half(uint16_t(a_raw.x >> 16)) * Fp16ToFloat(uint16_t(s_raw.x >> 16));
+  v[2] = Hy4Half(uint16_t(a_raw.y)) * Fp16ToFloat(uint16_t(s_raw.y));
+  v[3] = Hy4Half(uint16_t(a_raw.y >> 16)) * Fp16ToFloat(uint16_t(s_raw.y >> 16));
   Wht128Dpp(v);
-  const int dst_off = (d / 16 * j.packed_pitch + row) * 16 + d % 16;
+  uint16_t h[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     float scaled = v[i] * kHadNorm;
     asm volatile("" : "+v"(scaled));
-    j.packed[dst_off + i] = __half_as_ushort(__float2half_rn(scaled));
+    h[i] = __half_as_ushort(__float2half_rn(scaled));
   }
+  const uint2 packed = make_uint2(uint32_t(h[0]) | (uint32_t(h[2]) << 16),
+                                  uint32_t(h[1]) | (uint32_t(h[3]) << 16));
+  *reinterpret_cast<uint2*>(dst_rot + off) = packed;
 }
 
-// Fused Gate + Up + Clamped SwiGLU Prefill MoE WMMA (Height=64 -> RM=4, 0 PackLatent copy, 0 moe_up traffic!).
-// Reads directly from MALL-resident row-major rotated latent [rows, 1536] via token lookup.
-template <int CodeId, int Height = 64>
-__global__ void __launch_bounds__(128) Hy4Fitq2MoeGateUpWmmaKernel(
-    ExpertJob j, const uint16_t* __restrict__ x_latent_rot, int num_tokens) {
+// 1-wave register-only grouped MoE Prefill WMMA (ZERO LDS, ZERO barriers!):
+// kDown=false: kOut=kCols/2 gate+up pairs -> clamped SwiGLU -> contiguous grouped FP16 in j.gate!
+// kDown=true:  kOut=kCols down columns    -> deterministic FP16 in j.result (2x less DRAM than FP32)!
+template <int CodeId, bool kDown, int kBlocks = 4, int kCols = 4>
+__global__ void __launch_bounds__(32) Hy4Fitq2MoePrefillKernel(
+    ExpertJob j, const uint16_t* __restrict__ x_rot) {
   using Tr = Fitq2Traits<CodeId>;
-  constexpr int RM = Height / 16;
-  constexpr int kWin = 2;
-  alignas(16) __shared__ uint32_t wt_lds[4][Tr::kWords];
+  constexpr int kOut = kDown ? kCols : (kCols / 2);
+  constexpr int k_tiles = kLatentMoe >> 4;
+
   const RouteTile tile = Hy4ReadUniformDesc(j.tiles, blockIdx.y);
   if (!tile.count) return;
-  const auto wg = Hy4ReadUniformDesc(&j.experts[tile.id].gate, 0);
-  const auto wu = Hy4ReadUniformDesc(&j.experts[tile.id].up, 0);
-  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
-  const int lane = threadIdx.x & 31, lane16 = lane & 15, parity = lane >> 4;
-  constexpr int k_tiles = kLatentMoe >> 4;
-  const int tn = blockIdx.x * 4 + wave;
+  const int lane = threadIdx.x & 31, row = lane & 15, half = lane >> 4;
+  const int tn0 = blockIdx.x * kOut;
 
-  uint32_t* wt = wt_lds[wave];
-  const uint32_t tile_bytes = uint32_t(Tr::kWords) * sizeof(uint32_t);
-  const uint32_t col_bytes = uint32_t(k_tiles) * tile_bytes;
-  const auto rsg = StreamRsrc(wg.tiles + size_t(tn) * k_tiles * Tr::kWords, col_bytes);
-  const auto rsu = StreamRsrc(wu.tiles + size_t(tn) * k_tiles * Tr::kWords, col_bytes);
-  Fitq2SingleTileReg<Tr::kWords> cg, cu;
-  cg.Load(rsg, 0u, lane);
-  cu.Load(rsu, 0u, lane);
-
-  const uint32_t xbytes = uint32_t(num_tokens) * uint32_t(kLatentMoe) * sizeof(uint16_t);
-  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(x_latent_rot), xbytes);
-  uint32_t xo[RM];
+  const uint32_t* ptrs[kCols];
+  Hy4DeviceLinear wg{}, wu{};
+  if constexpr (kDown) {
+    wg = Hy4ReadUniformDesc(&j.experts[tile.id].down, 0);
 #pragma unroll
-  for (int r = 0; r < RM; ++r) {
-    const int local_r = 16 * r + lane16;
-    if (local_r < tile.count) {
-      const int tok = j.order[tile.first + local_r] / kTopK;
-      xo[r] = uint32_t(tok) * uint32_t(kLatentMoe * 2);
-    } else {
-      xo[r] = xbytes;
+    for (int c = 0; c < kCols; ++c)
+      ptrs[c] = wg.tiles + size_t(tn0 + c) * k_tiles * Tr::kWords;
+  } else {
+    wg = Hy4ReadUniformDesc(&j.experts[tile.id].gate, 0);
+    wu = Hy4ReadUniformDesc(&j.experts[tile.id].up, 0);
+#pragma unroll
+    for (int c = 0; c < kOut; ++c) {
+      ptrs[c] = wg.tiles + size_t(tn0 + c) * k_tiles * Tr::kWords;
+      ptrs[c + kOut] = wu.tiles + size_t(tn0 + c) * k_tiles * Tr::kWords;
     }
   }
+  Fitq2TileReader<CodeId, kCols> reader(ptrs, Tr::kWords, k_tiles);
 
-  GemmF8 acc_g[RM]{}, acc_u[RM]{};
+  const uint16_t* xbase = kDown ? (x_rot + size_t(tile.first) * kLatentMoe) : x_rot;
+  uint32_t xo[kBlocks];
+#pragma unroll
+  for (int b = 0; b < kBlocks; ++b) {
+    const int local_r = min(16 * b + row, tile.count - 1);
+    const int src_row = kDown ? local_r : (j.order[tile.first + local_r] / kTopK);
+    xo[b] = uint32_t(src_row) * uint32_t(kLatentMoe * 2);
+  }
+  const int live_blocks = (tile.count + 15) >> 4;
+
+  GemmF8 acc[kBlocks][kCols]{};
   for (int tk = 0; tk < k_tiles; ++tk) {
-    GemmH16 afr[kWin];
+    GemmH16 w[kCols];
+    reader.NextFull(w);
+    const uint16_t* xtk = xbase + size_t(tk) * 16;
+    GemmH16 xb = Fitq2ReadAt<GemmH16>(xtk, xo[0]);
 #pragma unroll
-    for (int r = 0; r < kWin; ++r) afr[r] = GemmAFragment<false>(xrs, xo[r], tk, nullptr, 0, 32);
-    asm volatile("" ::: "memory");
-
-    const uint32_t next_off = uint32_t(tk + 1) * tile_bytes;
-    cg.Store(wt, lane);
-    if (tk + 1 < k_tiles) cg.Load(rsg, next_off, lane);
-    GemmWaveSync();
-    const GemmH16 bg = Fitq2DecodeWmmaBFromLds<CodeId>(wt, lane16, parity);
-    GemmWaveSync();
-
-    cu.Store(wt, lane);
-    if (tk + 1 < k_tiles) cu.Load(rsu, next_off, lane);
-    GemmWaveSync();
-    const GemmH16 bu = Fitq2DecodeWmmaBFromLds<CodeId>(wt, lane16, parity);
-    GemmWaveSync();
-
+    for (int b = 0; b < kBlocks; ++b) {
+      if (b >= live_blocks) break;
+      const GemmH16 xb_next = (b + 1 < kBlocks && b + 1 < live_blocks)
+          ? Fitq2ReadAt<GemmH16>(xtk, xo[b + 1])
+          : GemmH16{};
 #pragma unroll
-    for (int r = 0; r < RM; ++r) {
-      if (16 * r >= tile.count) break;
-      const GemmH16 af = afr[r % kWin];
-      acc_g[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bg, acc_g[r]);
-      acc_u[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bu, acc_u[r]);
-#if defined(__HIP_DEVICE_COMPILE__)
-      asm volatile("" : : "v"(acc_g[r]), "v"(acc_u[r]) : "memory");
-#endif
-      if (r + kWin < RM) afr[r % kWin] = GemmAFragment<false>(xrs, xo[r + kWin], tk, nullptr, 0, 32);
+      for (int c = 0; c < kCols; ++c)
+        acc[b][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xb, w[c], acc[b][c]);
+      xb = xb_next;
     }
   }
 
   constexpr float unit = __builtin_bit_cast(float, Tr::kUnitBits);
-  const int col = 16 * tn + lane16;
-  const float sg = unit * Fp16ToFloat(wg.out_scale[col]);
-  const float su = unit * Fp16ToFloat(wu.out_scale[col]);
+  float sc[kCols];
 #pragma unroll
-  for (int rm = 0; rm < RM; ++rm) {
-    if (16 * rm >= tile.count) break;
+  for (int c = 0; c < kOut; ++c) {
+    const int col = 16 * (tn0 + c) + row;
+    sc[c] = unit * Fp16ToFloat(wg.out_scale[col]);
+    if constexpr (!kDown) sc[c + kOut] = unit * Fp16ToFloat(wu.out_scale[col]);
+  }
+
+  auto* dst_f16 = reinterpret_cast<uint16_t*>(kDown ? j.result : j.gate);
+#pragma unroll
+  for (int b = 0; b < kBlocks; ++b) {
+    if (b >= live_blocks) break;
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
-      const int local_r = 16 * rm + 2 * z + parity;
-      if (local_r < tile.count) {
-        const int slot = j.order[tile.first + local_r];
-        j.gate[size_t(slot) * kMoeInter + col] = SwiGate(acc_g[rm][z] * sg, acc_u[rm][z] * su, true);
-      }
-    }
-  }
-}
-
-// Prefill grouped MoE WMMA:
-// Height=128 (RM=8, RN=1) or Height=64 (RM=4, RN=2), half-wave v_permlanex16_b32 decode,
-// wave-private LDS tile prefetch + windowed A streaming -> <= 128 VGPRs, 0 spills!
-template <int CodeId, int Height>
-__global__ void __launch_bounds__(128) Hy4Fitq2MoeWmmaKernel(ExpertJob j) {
-  using Tr = Fitq2Traits<CodeId>;
-  constexpr int RM = Height / 16;
-  constexpr int RN = (Height >= 128) ? 1 : 2;
-  constexpr int kWin = 2;
-  alignas(16) __shared__ uint32_t wt_lds[4][Tr::kWords];
-  const RouteTile tile = Hy4ReadUniformDesc(j.tiles, blockIdx.y);
-  if (!tile.count) return;
-  const auto w = j.Linear(tile.id);
-  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
-  const int lane = threadIdx.x & 31, lane16 = lane & 15, parity = lane >> 4;
-  constexpr int k_tiles = kLatentMoe >> 4;
-  const int tn0 = (blockIdx.x * 4 + wave) * RN;
-
-  uint32_t* wt = wt_lds[wave];
-  const uint32_t tile_bytes = uint32_t(Tr::kWords) * sizeof(uint32_t);
-  const uint32_t col_bytes = uint32_t(k_tiles) * tile_bytes;
-  __amdgpu_buffer_rsrc_t wrs[RN];
-  Fitq2SingleTileReg<Tr::kWords> cur[RN];
+      const int local_r = 16 * b + 2 * z + half;
+      if (local_r >= tile.count) break;
+      const int dst_row = kDown ? j.order[tile.first + local_r] : (tile.first + local_r);
 #pragma unroll
-  for (int n = 0; n < RN; ++n) {
-    wrs[n] = StreamRsrc(w.tiles + size_t(tn0 + n) * k_tiles * Tr::kWords, col_bytes);
-    cur[n].Load(wrs[n], 0u, lane);
-  }
-
-  const uint32_t xbytes = uint32_t(j.packed_pitch) * uint32_t(kLatentMoe) * sizeof(uint16_t);
-  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(j.packed), xbytes);
-  const uint32_t astep = uint32_t(j.packed_pitch) * 32u;
-  uint32_t xo[RM];
-#pragma unroll
-  for (int r = 0; r < RM; ++r) {
-    const int local_r = 16 * r + lane16;
-    xo[r] = (local_r < tile.count) ? (uint32_t(tile.first + local_r) * 32u) : xbytes;
-  }
-
-  GemmF8 acc[RN][RM]{};
-  for (int tk = 0; tk < k_tiles; ++tk) {
-    GemmH16 afr[kWin];
-#pragma unroll
-    for (int r = 0; r < kWin; ++r) afr[r] = GemmAFragment<false>(xrs, xo[r], tk, nullptr, 0, int(astep));
-    asm volatile("" ::: "memory");
-
-    const uint32_t next_off = uint32_t(tk + 1) * tile_bytes;
-    GemmH16 bfrag[RN];
-#pragma unroll
-    for (int n = 0; n < RN; ++n) {
-      cur[n].Store(wt, lane);
-      if (tk + 1 < k_tiles) cur[n].Load(wrs[n], next_off, lane);
-      GemmWaveSync();
-      bfrag[n] = Fitq2DecodeWmmaBFromLds<CodeId>(wt, lane16, parity);
-      GemmWaveSync();
-    }
-
-#pragma unroll
-    for (int r = 0; r < RM; ++r) {
-      if (16 * r >= tile.count) break;
-      const GemmH16 af = afr[r % kWin];
-#pragma unroll
-      for (int n = 0; n < RN; ++n)
-        acc[n][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bfrag[n], acc[n][r]);
-#if defined(__HIP_DEVICE_COMPILE__)
-      asm volatile("" : : "v"(acc[0][r]) : "memory");
-#endif
-      if (r + kWin < RM) afr[r % kWin] = GemmAFragment<false>(xrs, xo[r + kWin], tk, nullptr, 0, int(astep));
-    }
-  }
-
-  constexpr float unit = __builtin_bit_cast(float, Tr::kUnitBits);
-#pragma unroll
-  for (int n = 0; n < RN; ++n) {
-    const int col = 16 * (tn0 + n) + lane16;
-    const float sc = unit * Fp16ToFloat(w.out_scale[col]);
-#pragma unroll
-    for (int rm = 0; rm < RM; ++rm) {
-      if (16 * rm >= tile.count) break;
-#pragma unroll
-      for (int z = 0; z < 8; ++z) {
-        const int local_r = 16 * rm + 2 * z + parity;
-        if (local_r < tile.count) {
-          const int slot = j.order[tile.first + local_r];
-          j.result[size_t(slot) * kLatentMoe + col] = acc[n][rm][z] * sc;
+      for (int c = 0; c < kOut; ++c) {
+        const int col = 16 * (tn0 + c) + row;
+        if constexpr (kDown) {
+          dst_f16[size_t(dst_row) * kLatentMoe + col] = __half_as_ushort(__float2half_rn(acc[b][c][z] * sc[c]));
+        } else {
+          const float v = SwiGate(acc[b][c][z] * sc[c], acc[b][c + kOut][z] * sc[c + kOut], true);
+          dst_f16[size_t(dst_row) * kMoeInter + col] = __half_as_ushort(__float2half_rn(v));
         }
       }
     }
   }
+}
+
+// Deterministic vectorized FP16 -> FP32 latent combine (halves MoE down DRAM read vs FP32!).
+__global__ void __launch_bounds__(256) Hy4Fitq2MoeLatentCombineFp16Kernel(
+    const uint16_t* __restrict__ routed_f16, const float* __restrict__ weights,
+    float* __restrict__ latent, int latent_stride) {
+  const int row = blockIdx.y;
+  const int d4 = (blockIdx.x * 256 + threadIdx.x);  // 4 elements per thread -> kLatentMoe / 4 = 384 -> grid.x = 2 (or 1536/1024)
+  const int d = d4 * 4;
+  if (d >= kLatentMoe) return;
+  float4 sum{0.f, 0.f, 0.f, 0.f};
+  const float* wrow = weights + size_t(row) * kTopK;
+  const uint16_t* base = routed_f16 + size_t(row) * kTopK * kLatentMoe + d;
+#pragma unroll
+  for (int k = 0; k < kTopK; ++k) {
+    const float wk = wrow[k];
+    const uint2 raw = *reinterpret_cast<const uint2*>(base + size_t(k) * kLatentMoe);
+    sum.x += wk * Hy4Half(uint16_t(raw.x));
+    sum.y += wk * Hy4Half(uint16_t(raw.x >> 16));
+    sum.z += wk * Hy4Half(uint16_t(raw.y));
+    sum.w += wk * Hy4Half(uint16_t(raw.y >> 16));
+  }
+  *reinterpret_cast<float4*>(latent + size_t(row) * latent_stride + d) = sum;
 }
 
 // Ordered exact MoE fallback for CRUCIBLE_EXACT=1.

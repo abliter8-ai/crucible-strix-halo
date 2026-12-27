@@ -21,8 +21,9 @@ struct MatrixRows {
 
 inline MatrixRows RowsOf(const Hy4Pass& p, Hy4Region r) { return {Hy4Ptr(p, r), Hy4Stride(r)}; }
 
-inline void Linear(const Hy4DeviceLinear& w, MatrixRows src, MatrixRows dst, const Hy4Pass& p) {
-  RunHy4TargetLinear(w, src.data, p.batch.rows, src.stride, dst.data, dst.stride, Hy4Scratch(p), p);
+inline void Linear(const Hy4DeviceLinear& w, MatrixRows src, MatrixRows dst, const Hy4Pass& p,
+                   bool skip_input_rot = false) {
+  RunHy4TargetLinear(w, src.data, p.batch.rows, src.stride, dst.data, dst.stride, Hy4Scratch(p), p, skip_input_rot);
 }
 
 inline int HeadCount(int layer, const Hy4Pass& p) {
@@ -167,12 +168,50 @@ struct KvRef {
 #pragma unroll
       for (int i = 0; i < 8; ++i) v[i] = Hy4BfBits(staged[d + i]);
     } else if (d < kKvLora) {
-      const float scale = Hy4Scale(bytes[kKvLora + d / 32]);
+      const uint8_t sc = bytes[kKvLora + d / 32];
+      const uint2 raw = *reinterpret_cast<const uint2*>(bytes + d);
+      if constexpr (Tier == Hy4KvTier::kFp8Latent) {
+        if (sc >= 10u && sc <= 239u) {
+          const uint32_t base = uint32_t(sc - 7u) << 7;
+          auto unpack4 = [&](uint32_t word, int off) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const uint8_t b = bytes[d + i];
-        const float value = Tier == Hy4KvTier::kFp8Latent ? Hy4Fp8(b) : float(int8_t(b));
-        v[i] = Hy4BfBits(value * scale);
+            for (int k = 0; k < 4; ++k) {
+              const uint32_t b = (word >> (k * 8)) & 0xffu;
+              const uint32_t m = b & 127u;
+              const uint32_t s = (b & 128u) << 8;
+              uint32_t mag;
+              if (m >= 8u && m < 127u) {
+                mag = (m << 4) + base;
+              } else if (m == 0u) {
+                mag = 0u;
+              } else if (m < 8u) {
+                const int lz = __clz(m);
+                mag = base + uint32_t((29 - lz) << 7) + ((m << (lz - 24)) & 0x70u);
+              } else {
+                mag = 0x7fc0u;
+              }
+              v[off + k] = uint16_t(s | mag);
+            }
+          };
+          unpack4(raw.x, 0);
+          unpack4(raw.y, 4);
+        } else {
+          const float scale = Hy4Scale(sc);
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            v[i] = Hy4BfBits(Hy4Fp8(uint8_t(raw.x >> (i * 8))) * scale);
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            v[4 + i] = Hy4BfBits(Hy4Fp8(uint8_t(raw.y >> (i * 8))) * scale);
+        }
+      } else {
+        const float scale = Hy4Scale(sc);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          v[i] = Hy4BfBits(float(int8_t(raw.x >> (i * 8))) * scale);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          v[4 + i] = Hy4BfBits(float(int8_t(raw.y >> (i * 8))) * scale);
       }
     } else {
       const auto* pe = reinterpret_cast<const uint16_t*>(bytes + kRotaryOffset);
@@ -269,7 +308,7 @@ __global__ void __launch_bounds__(128) Hy4MlaAbsorbQKernel(
 
 // A wave reads 128 contiguous bytes of W_K per channel. Each lane owns two
 // columns, so it can reuse each query element without splitting either sum.
-template <int R>
+template <int R, bool IsBf16 = false>
 __global__ void __launch_bounds__(128) Hy4MlaAbsorbQF16Kernel(
     const uint16_t* w, MatrixRows q, MatrixRows absorbed, int rows) {
   const int h = blockIdx.z, r0 = blockIdx.y * R, tid = threadIdx.x;
@@ -280,8 +319,6 @@ __global__ void __launch_bounds__(128) Hy4MlaAbsorbQF16Kernel(
     const int row = min(r0 + r, rows - 1);
     __builtin_memcpy(&query[r][2 * tid], q[row] + h * kQkHead + 2 * tid, 2 * sizeof(float));
   }
-  // A single row streams the weights once. For prefill, consecutive tiles
-  // share the same head. Limit lookahead to W_K so it never fetches W_V.
   constexpr int ahead = R == 1 ? 16 : 4, hint = R == 1 ? kCacheSlcDlc : kCacheDefault;
   static_assert(kNope % ahead == 0 && kRope <= 128);
   const auto* wk = w + h * kExpandWidth * kKvLora;
@@ -300,7 +337,8 @@ __global__ void __launch_bounds__(128) Hy4MlaAbsorbQF16Kernel(
     for (int i = 0; i < ahead; ++i) {
       const uint32_t pair = next[i];
       next[i] = load(d + ahead + i);
-      const float lo = Hy4Half(uint16_t(pair)), hi = Hy4Half(uint16_t(pair >> 16));
+      const float lo = IsBf16 ? Hy4Bf16(uint16_t(pair)) : Hy4Half(uint16_t(pair));
+      const float hi = IsBf16 ? Hy4Bf16(uint16_t(pair >> 16)) : Hy4Half(uint16_t(pair >> 16));
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         const float x = query[r][d + i];
@@ -316,6 +354,69 @@ __global__ void __launch_bounds__(128) Hy4MlaAbsorbQF16Kernel(
     const uint16_t pair[2] = {Hy4BfBits(sums[r][0]), Hy4BfBits(sums[r][1])};
     __builtin_memcpy(dst + col, pair, sizeof(pair));
     if (!blockIdx.x && tid < kRope) dst[kKvLora + tid] = Hy4BfBits(query[r][kNope + tid]);
+  }
+}
+
+__device__ __forceinline__ Frag Load16(const uint16_t* src) {
+  Frag f;
+  __builtin_memcpy(&f, src, sizeof(f));
+  return f;
+}
+
+__device__ __forceinline__ Acc Mma(Frag a, Frag b, Acc c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+
+// Prefill BF16 WMMA Q absorption: [rows, 192] x [192, 512] per head (64x64 tile, 4 waves, 6 KiB LDS).
+template <bool IsBf16>
+__global__ void __launch_bounds__(128) Hy4MlaAbsorbQWmmaKernel(
+    const uint16_t* w, MatrixRows q, MatrixRows absorbed, int rows, int h_offset = 0, int dst_byte_offset = 0) {
+  const int h_local = blockIdx.z, h = h_offset + h_local, r0 = blockIdx.y * 64, c0 = blockIdx.x * 64;
+  const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = tid & 15, parity = (tid >> 4) & 1;
+  alignas(16) __shared__ uint16_t s_q[64][16 + 8];
+  alignas(16) __shared__ uint16_t s_w[64][16 + 8];
+  Acc acc[4]{};
+  const int qr = tid >> 1, qd = (tid & 1) * 8;
+  const int wd = tid >> 3, wc = (tid & 7) * 8;
+  const int qrow = min(r0 + qr, rows - 1);
+  const float* qsrc = q[qrow] + h * kQkHead;
+  const uint16_t* wk = w + (h * kExpandWidth) * kKvLora + c0 + wc;
+#pragma clang loop unroll_count(1)
+  for (int d0 = 0; d0 < kNope; d0 += 16) {
+    Pack8 qv;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qv[i] = Hy4BfBits(qsrc[d0 + qd + i]);
+    *reinterpret_cast<Pack8*>(&s_q[qr][qd]) = qv;
+    const Pack8 wv = *reinterpret_cast<const Pack8*>(wk + (d0 + wd) * kKvLora);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      s_w[wc + i][wd] = IsBf16 ? wv[i] : Hy4BfBits(Hy4Half(wv[i]));
+    GemmGroupSync();
+    const Frag bf = Load16(s_w[wave * 16 + lane]);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) acc[b] = Mma(Load16(s_q[16 * b + lane]), bf, acc[b]);
+    GemmGroupSync();
+  }
+  const int col = c0 + wave * 16 + lane;
+#pragma unroll
+  for (int b = 0; b < 4; ++b) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int r = r0 + 16 * b + 2 * z + parity;
+      if (r < rows) {
+        auto* dst = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(absorbed[r]) + dst_byte_offset) +
+                    h_local * kKvWidth;
+        dst[col] = Hy4BfBits(acc[b][z]);
+      }
+    }
+  }
+  if (!blockIdx.x && r0 + qr < rows) {
+    auto* dst = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(absorbed[r0 + qr]) + dst_byte_offset) +
+                h_local * kKvWidth + kKvLora + (tid & 1) * 32;
+    const float* rsrc = q[r0 + qr] + h * kQkHead + kNope + (tid & 1) * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) dst[i] = Hy4BfBits(rsrc[i]);
   }
 }
 
@@ -362,16 +463,6 @@ __global__ void __launch_bounds__(256) Hy4MlaAbsorbedExactKernel(
   float* dst = absorbed[row] + h * kKvLora;
   dst[d] = a / denom;
   dst[d + 256] = b / denom;
-}
-
-__device__ __forceinline__ Frag Load16(const uint16_t* src) {
-  Frag f;
-  __builtin_memcpy(&f, src, sizeof(f));
-  return f;
-}
-
-__device__ __forceinline__ Acc Mma(Frag a, Frag b, Acc c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
 
 // Scores and probabilities have disjoint lifetimes. The low part keeps the
@@ -428,7 +519,7 @@ __device__ __forceinline__ void ValueTile(Acc (&acc)[4], const Tile<BC, Parts>& 
   }
 #pragma unroll
   for (int k = 0; k < BC; k += 16) {
-    const Frag ph = Load16(tile.prob.hi[col] + k), pl = Load16(tile.prob.lo[col] + k);
+    const Frag ph = Load16(tile.prob.hi[col] + k);
 #pragma unroll
     for (int i = 0; i < 4; i += 2) {
       const int d = ValueColumn(i);
@@ -440,9 +531,144 @@ __device__ __forceinline__ void ValueTile(Acc (&acc)[4], const Tile<BC, Parts>& 
         reinterpret_cast<unsigned*>(&a)[j] = __builtin_amdgcn_perm(odd, even, 0x05040100u);
         reinterpret_cast<unsigned*>(&b)[j] = __builtin_amdgcn_perm(odd, even, 0x07060302u);
       }
-      acc[i] = Mma(ph, a, Mma(pl, a, acc[i]));
-      acc[i + 1] = Mma(ph, b, Mma(pl, b, acc[i + 1]));
+      acc[i] = Mma(ph, a, acc[i]);
+      acc[i + 1] = Mma(ph, b, acc[i + 1]);
       __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+}
+
+struct alignas(16) Sparse32Shared {
+  uint16_t kv[16][kKvWidth + 8];
+  float score[2][4][16][16];
+  uint16_t prob[2][16][16];
+  float alpha[2][16];
+  int valid[16];
+};
+static_assert(sizeof(Sparse32Shared) <= 29696);
+
+// 32-head single-pass sparse prefill attention:
+// Reads & unpacks each 16-key FP8/Q8/BF16 KV tile ONCE for all 32 heads,
+// scores heads 0..15 (waves 0..3) and 16..31 (waves 4..7) with balanced 9-WMMA waves,
+// shares V LDS transpose across both head groups, and writes absorbed directly (4 barriers/tile).
+template <Hy4KvTier Tier>
+__global__ void __launch_bounds__(256) Hy4MlaSparse32PrefillKernel(
+    Hy4BatchPlan batch, History history, Hy4DeviceVector sinks, MatrixRows absorbed) {
+  const int row = blockIdx.x;
+  const int h = threadIdx.x >> 4, col = threadIdx.x & 15;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int g_score = wave >> 2, w_sub = wave & 3;
+  const int lane = threadIdx.x & 15, parity = (threadIdx.x >> 4) & 1;
+  const auto keys = Select(history, batch, row);
+
+  // Balanced query layout: each of the 4 sub-waves owns 128 latent + 16 rotary channels (9 WMMAs/wave).
+  const auto* qsrc = reinterpret_cast<const uint16_t*>(absorbed[row]) + (g_score * 16 + lane) * kKvWidth;
+  Frag query[9];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) query[i] = Load16(qsrc + w_sub * 128 + i * 16);
+  query[8] = Load16(qsrc + kKvLora + w_sub * 16);
+
+  constexpr float kLog2E = 1.4426950408889634f;
+  constexpr float kScaleLog2 = kAttentionScale * kLog2E;
+  __shared__ Sparse32Shared sm;
+  float peak[2] = {Read(sinks, h) * kLog2E, Read(sinks, 16 + h) * kLog2E};
+  float denom[2] = {1.f, 1.f};
+  Acc acc[2][4]{};
+
+  for (int start = 0; start < keys.count; start += 16) {
+    // Load 16 KV rows ONCE for all 32 heads!
+    {
+      const int key = threadIdx.x >> 4, l16 = threadIdx.x & 15;
+      const int token = keys.Token(start + key);
+      if (!l16) sm.valid[key] = token >= 0;
+      const auto ref = token >= 0 ? keys.cache.Row<Tier>(token) : KvRef{};
+#pragma unroll
+      for (int d = l16 * 8; d < kKvWidth; d += 128)
+        *reinterpret_cast<Pack8*>(&sm.kv[key][d]) = token >= 0 ? ref.template Load<Tier>(d) : Pack8{};
+    }
+    GemmGroupSync();
+
+    // Score BOTH 16-head groups simultaneously across all 8 waves (9 WMMAs/wave, <=217 VGPRs -> 2 WGs/CU)!
+    {
+      Acc sc{};
+      const uint16_t* kvp = sm.kv[lane];
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        sc = Mma(query[i], Load16(kvp + w_sub * 128 + i * 16), sc);
+      sc = Mma(query[8], Load16(kvp + kKvLora + w_sub * 16), sc);
+#pragma unroll
+      for (int z = 0; z < 8; ++z) sm.score[g_score][w_sub][2 * z + parity][lane] = sc[z];
+    }
+    GemmGroupSync();
+
+    // Softmax for both head groups (prob is separate from score -> no extra barrier!)
+    float log0 = -INFINITY, log1 = -INFINITY;
+    if (sm.valid[col]) {
+      const auto& s0 = sm.score[0];
+      const auto& s1 = sm.score[1];
+      log0 = (s0[0][h][col] + s0[1][h][col] + s0[2][h][col] + s0[3][h][col]) * kScaleLog2;
+      log1 = (s1[0][h][col] + s1[1][h][col] + s1[2][h][col] + s1[3][h][col]) * kScaleLog2;
+    }
+    auto do_soft = [&](int g, float x) {
+      const float next = Reduce<16, true>(fmaxf(peak[g], x));
+      const float old = (peak[g] == -INFINITY) ? 0.f : (peak[g] == next ? 1.f : exp2f(peak[g] - next));
+      const float p = (x == -INFINITY) ? 0.f : (x == next ? 1.f : exp2f(x - next));
+      sm.prob[g][h][col] = Hy4BfBits(p);
+      const float add = Reduce<16, false>(p);
+      if (!col) sm.alpha[g][h] = old;
+      denom[g] = denom[g] * old + add;
+      peak[g] = next;
+    };
+    do_soft(0, log0);
+    do_soft(1, log1);
+    GemmGroupSync();
+
+    // Rescale accumulators and apply ValueTile sharing V transpose across BOTH head groups!
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const float old = sm.alpha[g][2 * z + parity];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[g][i][z] *= old;
+      }
+    }
+    const Frag p0 = Load16(sm.prob[0][lane]);
+    const Frag p1 = Load16(sm.prob[1][lane]);
+#pragma unroll
+    for (int i = 0; i < 4; i += 2) {
+      const int d = ValueColumn(i);
+      Frag a, b;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const unsigned even = *reinterpret_cast<const unsigned*>(&sm.kv[2 * j][d]);
+        const unsigned odd = *reinterpret_cast<const unsigned*>(&sm.kv[2 * j + 1][d]);
+        reinterpret_cast<unsigned*>(&a)[j] = __builtin_amdgcn_perm(odd, even, 0x05040100u);
+        reinterpret_cast<unsigned*>(&b)[j] = __builtin_amdgcn_perm(odd, even, 0x07060302u);
+      }
+      acc[0][i] = Mma(p0, a, acc[0][i]);
+      acc[0][i + 1] = Mma(p0, b, acc[0][i + 1]);
+      acc[1][i] = Mma(p1, a, acc[1][i]);
+      acc[1][i + 1] = Mma(p1, b, acc[1][i + 1]);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    GemmGroupSync();
+  }
+
+  if (!col) {
+    sm.alpha[0][h] = 1.f / denom[0];
+    sm.alpha[1][h] = 1.f / denom[1];
+  }
+  GemmGroupSync();
+#pragma unroll
+  for (int g = 0; g < 2; ++g) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int hh = g * 16 + 2 * z + parity;
+      const float inv = sm.alpha[g][2 * z + parity];
+      float* dst = absorbed[row] + hh * kKvLora;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dst[ValueColumn(i)] = acc[g][i][z] * inv;
     }
   }
 }
@@ -571,7 +797,7 @@ __global__ void __launch_bounds__(256) Hy4MlaAbsorbedMergeKernel(
 inline constexpr int kValueCols = 4, kValueTile = 8 * kValueCols;
 static_assert(kVHead % kValueTile == 0);
 
-template <int R>
+template <int R, bool IsBf16 = false>
 __global__ void __launch_bounds__(256) Hy4MlaValueProjGateF16Kernel(
     const uint16_t* w, MatrixRows absorbed, MatrixRows gate, MatrixRows out, int rows) {
   const int h = blockIdx.y, r0 = blockIdx.z * R, lane = threadIdx.x & 31;
@@ -592,7 +818,8 @@ __global__ void __launch_bounds__(256) Hy4MlaValueProjGateF16Kernel(
   for (int k = 0; k < kKvLora; k += 32) {
     float weight[kValueCols];
 #pragma unroll
-    for (int c = 0; c < kValueCols; ++c) weight[c] = Hy4Half(src[c * kKvLora + k]);
+    for (int c = 0; c < kValueCols; ++c)
+      weight[c] = IsBf16 ? Hy4Bf16(src[c * kKvLora + k]) : Hy4Half(src[c * kKvLora + k]);
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const float x = latent[r][k + lane];
@@ -610,6 +837,58 @@ __global__ void __launch_bounds__(256) Hy4MlaValueProjGateF16Kernel(
       for (int c = 0; c < kValueCols; ++c) {
         const int j = h * kVHead + v0 + c;
         out[r0 + r][j] = Gate(sums[r][c], gate[r0 + r][j]);
+      }
+    }
+  }
+}
+
+// Prefill BF16 WMMA Value projection + Gate: [rows, 512] x [512, 256]^T per head (64x64 tile, 4 waves, 5 KiB LDS).
+template <bool IsBf16>
+__global__ void __launch_bounds__(128) Hy4MlaValueProjGateWmmaKernel(
+    const uint16_t* w, MatrixRows absorbed, MatrixRows gate, MatrixRows out, int rows, int h_offset = 0) {
+  const int h = h_offset + blockIdx.z, r0 = blockIdx.y * 64, v0 = blockIdx.x * 64;
+  const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = tid & 15, parity = (tid >> 4) & 1;
+  alignas(16) __shared__ uint16_t s_a[64][32 + 8];
+  Acc acc[4]{};
+  const int ar = tid >> 1, ak = (tid & 1) * 16;
+  const int arow = min(r0 + ar, rows - 1);
+  const float* asrc = absorbed[arow] + h * kKvLora;
+  const int v = v0 + wave * 16 + lane;
+  const uint16_t* wrow = w + (h * kExpandWidth + kNope + v) * kKvLora;
+#pragma clang loop unroll_count(1)
+  for (int k0 = 0; k0 < kKvLora; k0 += 32) {
+#pragma unroll
+    for (int g = 0; g < 16; g += 8) {
+      Pack8 av;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) av[i] = Hy4BfBits(asrc[k0 + ak + g + i]);
+      *reinterpret_cast<Pack8*>(&s_a[ar][ak + g]) = av;
+    }
+    GemmGroupSync();
+#pragma unroll
+    for (int dk = 0; dk < 32; dk += 16) {
+      Frag bf;
+      if constexpr (IsBf16) {
+        bf = Load16(wrow + k0 + dk);
+      } else {
+        const auto* p16 = wrow + k0 + dk;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) bf[i] = short(Hy4BfBits(Hy4Half(p16[i])));
+      }
+#pragma unroll
+      for (int b = 0; b < 4; ++b) acc[b] = Mma(Load16(s_a[16 * b + lane] + dk), bf, acc[b]);
+    }
+    GemmGroupSync();
+  }
+#pragma unroll
+  for (int b = 0; b < 4; ++b) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int r = r0 + 16 * b + 2 * z + parity;
+      if (r < rows) {
+        const int j = h * kVHead + v;
+        out[r][j] = Gate(acc[b][z], gate[r][j]);
       }
     }
   }
@@ -662,6 +941,12 @@ inline void RunExact(const Hy4Pass& p, int heads, History history, Hy4DeviceVect
 
 template <Hy4KvTier Tier>
 inline void RunSplits(const Hy4Pass& p, int heads, History history, Hy4DeviceVector sinks, MatrixRows absorbed) {
+  // 32-head single-pass sparse prefill kernel: loads KV ONCE for all 32 heads, 0 idle waves, 0 merge kernel!
+  if (!p.DecodeMath() && heads == kHeadsSparse && p.batch.rows >= 32) {
+    Hy4MlaSparse32PrefillKernel<Tier><<<p.batch.rows, 256, 0, p.stream>>>(p.batch, history, sinks, absorbed);
+    HIP_OK(hipGetLastError());
+    return;
+  }
   // The split count sets the softmax merge order. Use one-row geometry for
   // every decode slot, including the other rows of a speculative pass.
   const int groups = heads / 16, blocks = groups * (p.DecodeMath() ? 1 : p.batch.rows);
@@ -687,8 +972,15 @@ inline void RunAbsorbed(const Hy4DeviceAttention& a, int layer, int heads, const
   const auto history = HistoryFor(p, layer);
   const auto w = Kvb(a, heads);
   const int tiles = (p.batch.rows + R - 1) / R;
-  if (!Exact && !w.f32 && w.f16 && !(uintptr_t(w.f16) % 4)) {
-    Hy4MlaAbsorbQF16Kernel<R><<<dim3(kKvLora / 256, tiles, heads), 128, 0, p.stream>>>(
+  if (!Exact && !w.f32 && p.batch.rows >= 32 && (w.bf16 || w.f16)) {
+    const dim3 qgrid(kKvLora / 64, (p.batch.rows + 63) / 64, heads);
+    if (w.bf16) Hy4MlaAbsorbQWmmaKernel<true><<<qgrid, 128, 0, p.stream>>>(w.bf16, query, absorbed, p.batch.rows);
+    else Hy4MlaAbsorbQWmmaKernel<false><<<qgrid, 128, 0, p.stream>>>(w.f16, query, absorbed, p.batch.rows);
+  } else if (!Exact && !w.f32 && w.bf16 && !(uintptr_t(w.bf16) % 4)) {
+    Hy4MlaAbsorbQF16Kernel<R, true><<<dim3(kKvLora / 256, tiles, heads), 128, 0, p.stream>>>(
+        w.bf16, query, absorbed, p.batch.rows);
+  } else if (!Exact && !w.f32 && w.f16 && !(uintptr_t(w.f16) % 4)) {
+    Hy4MlaAbsorbQF16Kernel<R, false><<<dim3(kKvLora / 256, tiles, heads), 128, 0, p.stream>>>(
         w.f16, query, absorbed, p.batch.rows);
   } else {
     Hy4MlaAbsorbQKernel<Exact, R><<<dim3(kKvLora / 128, heads, tiles), 128, 0, p.stream>>>(
@@ -705,8 +997,15 @@ inline void RunAbsorbed(const Hy4DeviceAttention& a, int layer, int heads, const
     RunSplits<Hy4KvTier::kQ8Latent>(p, heads, history, a.sinks, absorbed);
   }
   const auto gate = RowsOf(p, l.gate), out = RowsOf(p, l.attention);
-  if (!Exact && !w.f32 && w.f16) {
-    Hy4MlaValueProjGateF16Kernel<R><<<dim3(kVHead / kValueTile, heads, tiles), 256, 0, p.stream>>>(
+  if (!Exact && !w.f32 && p.batch.rows >= 32 && (w.bf16 || w.f16)) {
+    const dim3 vgrid(kVHead / 64, (p.batch.rows + 63) / 64, heads);
+    if (w.bf16) Hy4MlaValueProjGateWmmaKernel<true><<<vgrid, 128, 0, p.stream>>>(w.bf16, absorbed, gate, out, p.batch.rows);
+    else Hy4MlaValueProjGateWmmaKernel<false><<<vgrid, 128, 0, p.stream>>>(w.f16, absorbed, gate, out, p.batch.rows);
+  } else if (!Exact && !w.f32 && w.bf16) {
+    Hy4MlaValueProjGateF16Kernel<R, true><<<dim3(kVHead / kValueTile, heads, tiles), 256, 0, p.stream>>>(
+        w.bf16, absorbed, gate, out, p.batch.rows);
+  } else if (!Exact && !w.f32 && w.f16) {
+    Hy4MlaValueProjGateF16Kernel<R, false><<<dim3(kVHead / kValueTile, heads, tiles), 256, 0, p.stream>>>(
         w.f16, absorbed, gate, out, p.batch.rows);
   } else {
     Hy4MlaValueProjGateKernel<Exact, R><<<dim3(Exact ? 1 : kVHead / 8, heads, tiles), 256, 0, p.stream>>>(
@@ -727,11 +1026,19 @@ inline void LaunchHy4MlaProject(const Hy4DeviceAttention& a, int layer, const do
     throw std::invalid_argument("Hy4.1: incompatible attention projections");
   const auto x = RowsOf(p, l.normalized), q = RowsOf(p, l.query);
   const auto ql = RowsOf(p, l.q_latent), kv = RowsOf(p, l.kv);
+  const bool share_x_rot = !p.exact_mode && a.qa.fitq2_code_id && a.kva.fitq2_code_id && a.gate.fitq2_code_id &&
+                           a.qa.in_scale == a.kva.in_scale && a.qa.in_scale == a.gate.in_scale &&
+                           (!p.DecodeMath() ? (p.batch.rows >= 64) : (p.batch.rows <= kVerifyRows));
   Linear(a.qa, x, ql, p);
+  if (share_x_rot) {
+    // Reuse rotated x in s.xh for kva and gate before qb overwrites s.xh!
+    Linear(a.kva, x, kv, p, true);
+    Linear(a.gate, x, RowsOf(p, l.gate), p, true);
+  }
   Hy4MlaQueryNormKernel<<<p.batch.rows, 256, 0, p.stream>>>(ql, a.q_norm_bf16, p.exact_mode);
   HIP_OK(hipGetLastError());
   Linear(a.qb, ql, q, p);
-  Linear(a.kva, x, kv, p);
+  if (!share_x_rot) Linear(a.kva, x, kv, p);
   const auto rotate = [&]<Hy4KvTier Tier>() {
     Hy4KvNormMRopeStoreKernel<Tier><<<dim3(p.batch.rows, 1 + heads / 8), 256, 0, p.stream>>>(
         p.batch, p.paging, q, kv, a.kv_norm_bf16, p.axes, inv_freq, kSparseSource[layer], p.exact_mode);
@@ -740,7 +1047,7 @@ inline void LaunchHy4MlaProject(const Hy4DeviceAttention& a, int layer, const do
   if (!Sparse(layer) || p.paging.tier == Hy4KvTier::kBf16) rotate.template operator()<Hy4KvTier::kBf16>();
   else if (p.paging.tier == Hy4KvTier::kFp8Latent) rotate.template operator()<Hy4KvTier::kFp8Latent>();
   else rotate.template operator()<Hy4KvTier::kQ8Latent>();
-  Linear(a.gate, x, RowsOf(p, l.gate), p);
+  if (!share_x_rot) Linear(a.gate, x, RowsOf(p, l.gate), p);
 }
 
 inline void LaunchHy4MlaAbsorbed(const Hy4DeviceAttention& a, int layer, const Hy4Pass& p) {

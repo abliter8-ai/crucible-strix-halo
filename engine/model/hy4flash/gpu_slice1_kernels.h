@@ -733,12 +733,124 @@ __global__ void __launch_bounds__(256) Hy4IhcFinalizePreMixRmsNormKernel(
   }
 }
 
+// Fused single-pass pre-mix iHC + RMSNorm for prefill (splits == 1, !exact):
+// Reads streams ONCE from DRAM across all 9 (or 5) projection columns and mixes hot from L2.
+template <int R, int Cols>
+__global__ void __launch_bounds__(256) Hy4IhcFusedPreKernel(
+    const float* streams, int stride, int rows, const float* fn, const float* base, const float* scale,
+    const uint16_t* norm, float* post, float* y, int y_stride) {
+  const int first = blockIdx.x * R, tid = threadIdx.x;
+  const auto* w = reinterpret_cast<const float4*>(fn);
+  float sum[R][Cols]{};
+  for (int i = tid; i < kFlat / 4; i += 256) {
+    float4 x[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      x[r] = reinterpret_cast<const float4*>(streams + min(first + r, rows - 1) * stride)[i];
+      sum[r][0] += (x[r].x * x[r].x + x[r].y * x[r].y) + (x[r].z * x[r].z + x[r].w * x[r].w);
+    }
+#pragma unroll
+    for (int c = 1; c < Cols; ++c) {
+      const float4 v = w[(c - 1) * (kFlat / 4) + i];
+#pragma unroll
+      for (int r = 0; r < R; ++r)
+        sum[r][c] += (v.x * x[r].x + v.y * x[r].y) + (v.z * x[r].z + v.w * x[r].w);
+    }
+  }
+  __shared__ float red[8], s_pre[R][kHcMult];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const float inv = InvNorm(BlockSum<256>(sum[r][0], red), kFlat);
+#pragma unroll
+    for (int c = 0; c < kHcMult; ++c) {
+      const float v = BlockSum<256>(sum[r][1 + c], red);
+      if (!tid) s_pre[r][c] = Logistic(v * inv * scale[0] + base[c]) + kIhcEps;
+    }
+    if constexpr (Cols > 1 + kHcMult) {
+#pragma unroll
+      for (int c = 0; c < kHcMult; ++c) {
+        const float v = BlockSum<256>(sum[r][1 + kHcMult + c], red);
+        if (!tid && first + r < rows)
+          post[(first + r) * kHcMult + c] = 2.f * Logistic(v * inv * scale[1] + base[kHcMult + c]) + kIhcEps;
+      }
+    }
+  }
+  __syncthreads();
+  constexpr int kVec = kPerThread / 4;
+  for (int r = 0; r < R; ++r) {
+    if (first + r >= rows) break;
+    const float* sr = streams + (first + r) * stride;
+    const float p0 = s_pre[r][0], p1 = s_pre[r][1], p2 = s_pre[r][2], p3 = s_pre[r][3];
+    float4 mix[kVec];
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const int idx4 = tid + i * 256;
+      const float4 s0 = reinterpret_cast<const float4*>(sr + 0 * kHidden)[idx4];
+      const float4 s1 = reinterpret_cast<const float4*>(sr + 1 * kHidden)[idx4];
+      const float4 s2 = reinterpret_cast<const float4*>(sr + 2 * kHidden)[idx4];
+      const float4 s3 = reinterpret_cast<const float4*>(sr + 3 * kHidden)[idx4];
+      mix[i] = {p0 * s0.x + p1 * s1.x + p2 * s2.x + p3 * s3.x,
+                p0 * s0.y + p1 * s1.y + p2 * s2.y + p3 * s3.y,
+                p0 * s0.z + p1 * s1.z + p2 * s2.z + p3 * s3.z,
+                p0 * s0.w + p1 * s1.w + p2 * s2.w + p3 * s3.w};
+      ss += (mix[i].x * mix[i].x + mix[i].y * mix[i].y) + (mix[i].z * mix[i].z + mix[i].w * mix[i].w);
+    }
+    const float inv_y = InvNorm(BlockSum<256>(ss, red), kHidden);
+    auto* yr = reinterpret_cast<float4*>(y + (first + r) * y_stride);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const int idx4 = tid + i * 256, d = idx4 * 4;
+      yr[idx4] = {mix[i].x * inv_y * Hy4Bf16(norm[d + 0]),
+                  mix[i].y * inv_y * Hy4Bf16(norm[d + 1]),
+                  mix[i].z * inv_y * Hy4Bf16(norm[d + 2]),
+                  mix[i].w * inv_y * Hy4Bf16(norm[d + 3])};
+    }
+  }
+}
+
 template <bool AddShared, bool Exact>
 __global__ void __launch_bounds__(256) Hy4IhcPostNormResidualKernel(
     float* streams, int stride, const float* branch, int branch_stride, const float* shared, int shared_stride,
     const uint16_t* norm, const float* post, float* scratch) {
   __shared__ float red[8];
   const int row = blockIdx.x, tid = threadIdx.x;
+  if constexpr (!Exact) {
+    constexpr int kVec = kPerThread / 4;
+    const auto* br = reinterpret_cast<const float4*>(branch + row * branch_stride);
+    const auto* sh = AddShared ? reinterpret_cast<const float4*>(shared + row * shared_stride) : nullptr;
+    float4 v[kVec];
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const int idx4 = tid + i * 256;
+      v[i] = br[idx4];
+      if constexpr (AddShared) {
+        const float4 sv = sh[idx4];
+        v[i] = {v[i].x + sv.x, v[i].y + sv.y, v[i].z + sv.z, v[i].w + sv.w};
+      }
+      ss += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+    }
+    const float inv = InvNorm(BlockSum<256>(ss, red), kHidden);
+    const float p0 = post[row * kHcMult + 0], p1 = post[row * kHcMult + 1];
+    const float p2 = post[row * kHcMult + 2], p3 = post[row * kHcMult + 3];
+    float* sr = streams + row * stride;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const int idx4 = tid + i * 256, d = idx4 * 4;
+      const float4 x = {v[i].x * inv * Hy4Bf16(norm[d + 0]),
+                        v[i].y * inv * Hy4Bf16(norm[d + 1]),
+                        v[i].z * inv * Hy4Bf16(norm[d + 2]),
+                        v[i].w * inv * Hy4Bf16(norm[d + 3])};
+      auto add4 = [&](int c, float pw) {
+        auto* dst = reinterpret_cast<float4*>(sr + c * kHidden);
+        float4 cur = dst[idx4];
+        dst[idx4] = {cur.x + pw * x.x, cur.y + pw * x.y, cur.z + pw * x.z, cur.w + pw * x.w};
+      };
+      add4(0, p0); add4(1, p1); add4(2, p2); add4(3, p3);
+    }
+    return;
+  }
   scratch += row * kHidden;
   float v[kPerThread], ss = 0;
 #pragma unroll
@@ -746,8 +858,7 @@ __global__ void __launch_bounds__(256) Hy4IhcPostNormResidualKernel(
     const int d = tid + i * 256;
     v[i] = branch[row * branch_stride + d];
     if constexpr (AddShared) v[i] += shared[row * shared_stride + d];
-    if constexpr (Exact) scratch[d] = v[i];
-    else ss += v[i] * v[i];
+    scratch[d] = v[i];
   }
   const float inv = BranchInv<Exact>(ss, scratch, red);
 #pragma unroll
