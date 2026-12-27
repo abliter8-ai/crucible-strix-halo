@@ -46,7 +46,7 @@ Cold uncached HTTP prompt reading (prefill) measured on the same 128 GB AMD Stri
 | Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (32K) | 866.2 | 32K | feat/hy4flash-fitq2-v0591 |
 | Hy4.1-flash 185B · Stock EXL3 4.0 bpw (4K) | 705.6 | 4K | upstream v0.59.1 |
 
-FITQ 2.0 + RAM-resident INT4 Engram lifts Hy4.1-flash prefill by +29% over stock Crucible EXL3 4.0bpw (and +47-83% over EXL3 4.10bpw + NVMe Engram), while NemoChonk FITQ 2.0 sustains >1,510 tok/s at 32K. [Tested Hy4.1-flash revision](https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475)
+Our 3.05 bpw FITQ 2.0 pack and zero-spill kernels lift Hy4.1-flash prefill by +29% over stock Crucible EXL3 4.0bpw (and +47-83% over EXL3 4.10bpw), while NemoChonk FITQ 2.0 sustains >1,510 tok/s at 32K. [Tested Hy4.1-flash revision](https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475)
 
 ## How fast does it write replies?
 
@@ -72,10 +72,10 @@ All four FITQ 2.0 configurations pass 3/3 exact plain-vs-drafted greedy parity. 
 | **abliter8 Crucible `v0.59.1` (`FITQ 2.0 3.05 bpw` + RAM INT4 Engram)** | **53 s** | **909.8–913.9 tok/s** | **866.2 tok/s** | **20.8–21.0 / 58.8 tok/s** | **42.0 / 75.9** *(code, think off)* · `31.0 / 52.8` *(think on)* | **35/40 (`87.5%`)** |
 | [`abliter8-ai/warpgrid`](https://github.com/abliter8-ai/warpgrid) (`FITQ 2.0 3.05 bpw` + RAM INT4 Engram, auto 4K chunk) | **41–44 s** | **1,006.0 tok/s** | **958.4 tok/s** (`882` @ 120K) | **23.0 / 60.9–62.5 tok/s** | **41.8–46.4 / 78.0** *(greedy)* · `24.9–33.0 / 60.5` *(temp 0.6, think on)* | **37/40 (`92.5%`)** |
 
-**Why FITQ 2.0 + RAM INT4 Engram pulls ahead of stock Crucible EXL3 + NVMe Engram on 128 GB Strix Halo:**
-- **Prefill jumps `+47%` to `+83%` in Crucible (`910–914` vs `499–620 tok/s`):** Stock Crucible with BF16 NVMe Engram pays random SSD latency during prompt ingestion and streams ~34% more weight bits across the 256 GB/s LPDDR5X bus (`4.10` vs `3.05 bpw`). Compressing the 4 Engram tables to `33 GB` group-128 INT4 keeps them 100% in unified RAM and eliminates disk stalls.
+**Why our 3.05 bpw FITQ 2.0 build pulls ahead of stock Crucible EXL3 on 128 GB Strix Halo:**
+- **Prefill jumps `+47%` to `+83%` in Crucible (`910–914` vs `499–620 tok/s`):** Moving from `4.10` to `3.05 bpw` cuts main weight traffic across the 256 GB/s LPDDR5X bus by ~26–34%, and our zero-spill Wave32 prefill kernels avoid extra FP32 round-trips. Keeping the `33 GB` INT4 Engram tables in RAM also removes SSD sensitivity on slower drives, though we have not yet run a controlled RAM-vs-NVMe Engram A/B on identical weights.
 - **Higher worst-case decode floor (`21.0` vs `16.5 tok/s` plain):** On harder prompts with lower draft acceptance (such as the 90.7 s / 22.8 tok/s turn in the EXL3 4.10 comparator), moving fewer bits per weight raises the undrafted floor by `+27%` in Crucible (`+39%` in WarpGrid) and lifts `c=4` drafted coding to **`75.9 tok/s`** (`+16.4%` vs stock Crucible EXL3).
-- **Honest trade-off:** EXL3 `4.10 bpw` + BF16 NVMe Engram keeps more weight bits per parameter and leaves Engram off RAM (useful when memory is tighter). On a 128 GB Strix Halo, `3.05 bpw` FITQ 2.0 + RAM INT4 Engram fits with ~25 GiB free, eliminates SSD wear/stutter, and retains `87.5–92.5%` on our 40-task suite (isolated BF16-vs-INT4 Engram factual-trivia recall has not yet been ablated).
+- **Honest trade-off:** EXL3 `4.10 bpw` + BF16 NVMe Engram keeps higher precision and frees up ~33 GB of RAM for desktop apps (on a fast NVMe SSD, Crucible's background prefetch and 254 MB row cache hide most Engram latency during decode anyway). On a dedicated 128 GB Strix Halo, `3.05 bpw` FITQ 2.0 + RAM INT4 Engram still leaves ~25 GiB free and retains `87.5–92.5%` on our 40-task suite (isolated BF16-vs-INT4 Engram recall and RAM-vs-NVMe deltas have not yet been ablated).
 
 ## Does answer quality hold up?
 

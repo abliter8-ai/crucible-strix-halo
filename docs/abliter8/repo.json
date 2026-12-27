@@ -55,7 +55,7 @@
       "method": "Cold uncached HTTP prompt reading (prefill) measured on the same 128 GB AMD Strix Halo (Radeon 8060S) across our two FITQ 2.0 branches and the upstream Crucible v0.59.1 EXL3-4.0bpw release reference. NemoChonk runs use 8K and 32K contexts; Hy4.1-flash runs use 2K, 4K, and 32K contexts with 100% RAM-resident INT4 Engram.",
       "source": "https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475",
       "source_label": "Tested Hy4.1-flash revision",
-      "takeaway": "FITQ 2.0 + RAM-resident INT4 Engram lifts Hy4.1-flash prefill by +29% over stock Crucible EXL3 4.0bpw (and +47-83% over EXL3 4.10bpw + NVMe Engram), while NemoChonk FITQ 2.0 sustains >1,510 tok/s at 32K.",
+      "takeaway": "Our 3.05 bpw FITQ 2.0 pack and zero-spill kernels lift Hy4.1-flash prefill by +29% over stock Crucible EXL3 4.0bpw (and +47-83% over EXL3 4.10bpw), while NemoChonk FITQ 2.0 sustains >1,510 tok/s at 32K.",
       "unit": "tok/s",
       "places": 1,
       "better": "higher",
