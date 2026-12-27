@@ -2,6 +2,27 @@
 
 Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.59.1` accelerates [Hy4.1-flash](docs/HY4_FLASH_DESIGN.md) prefill and batched decode.
 
+## abliter8 `Hy4.1-flash` FITQ 2.0 (`3.05 bpw`) Fork (`feat/hy4flash-fitq2-v0591`)
+
+This branch adds native `gfx1151` Wave32 **FITQ 2.0** kernels and a 100% RAM-resident `int4_group128` Engram reader to Crucible `v0.59.1` (`303` compiled HSACO kernels, `88` FITQ 2.0 kernels, **`0` register spills**, `9/9` CTest pass, `3/3` exact plain-vs-DFly2-LC greedy parity, Vision `"Red"`, strict tool calling, and `35/40` = `87.5%` frozen 16K `4×10` quality on [`abliter8-ai/Hy4.1-flash-FITQ2-3.05bpw`](https://huggingface.co/abliter8-ai/Hy4.1-flash-FITQ2-3.05bpw)).
+
+### How it compares against stock Crucible EXL3 and `abliter8-ai/warpgrid` (128 GB Strix Halo)
+
+| Setup (AMD Radeon 8060S, 128 GB UMA) | Cold Boot | Cold Prefill (`2K–4K`) | Cold Prefill (`30K–32K`) | Plain Decode (`c=1` / `c=4`) | Drafted Decode (`c=1` / `c=4`) | 4×10 Quality |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Crucible `v0.59.1` (`EXL3 4.0 bpw` + NVMe Engram, release target) | — | 705.6 tok/s | 643.8 tok/s | 16.5 / 50.3 tok/s | — / 65.2 tok/s *(code)* | — |
+| Stock Crucible (`Honkware EXL3 4.10 bpw` + BF16 DFly2-LC + BF16 NVMe Engram, 3 live turns) | — | 498.8–620.4 tok/s | — | — | **22.8 / 34.4 / 40.2 tok/s** *(solo)* | — |
+| **This branch: abliter8 Crucible `v0.59.1` (`FITQ 2.0 3.05 bpw` + RAM INT4 Engram)** | **53 s** | **909.8–913.9 tok/s** | **866.2 tok/s** | **20.8–21.0 / 58.8 tok/s** | **42.0 / 75.9 tok/s** *(code, think off)* · `31.0 / 52.8` *(think on)* | **35/40 (`87.5%`)** |
+| [`abliter8-ai/warpgrid`](https://github.com/abliter8-ai/warpgrid) (`FITQ 2.0 3.05 bpw` + RAM INT4 Engram, auto 4K chunk) | **41–44 s** | **1,006.0 tok/s** | **958.4 tok/s** (`882` @ 120K) | **23.0 / 60.9–62.5 tok/s** | **41.8–46.4 / 78.0 tok/s** *(code, think off)* · `24.9–33.0 / 60.5` *(temp 0.6, think on)* | **37/40 (`92.5%`)** |
+
+**Why FITQ 2.0 + RAM-resident INT4 Engram outperforms stock Crucible EXL3 + NVMe Engram on 128 GB Strix Halo:**
+
+1. **Prefill jumps +47% to +83% in Crucible alone (`910–914` vs `499–620 tok/s`):** Stock Crucible with BF16 NVMe Engram incurs random SSD read latency during prompt ingestion and streams ~34% more weight bits across the 256 GB/s LPDDR5X bus (`4.10` vs `3.05 bpw`). Holding the `33 GB` INT4 Engram tables resident in unified RAM and dequantising FITQ 2.0 tiles directly in Wave32 registers removes disk stalls and cuts prompt wait time nearly in half.
+2. **Higher worst-case decode floor (`21.0` plain vs `16.5 tok/s` plain):** In the independent 3-turn stock Crucible EXL3 4.10 bpw run (`14.0 s @ 40.2 tok/s`, `48.2 s @ 34.4 tok/s`, `90.7 s @ 22.8 tok/s`), lower draft acceptance on the hardest 90-second turn pulled drafted decode down to `22.8 tok/s`. Cutting weight bits from `4.10` to `3.05 bpw` lifts the **undrafted** floor by `+27%` in Crucible (`21.0 tok/s`) and `+39%` in WarpGrid (`23.0 tok/s`), keeping slow/hard turns faster and lifting 4-stream drafted coding to **`75.9 tok/s`** (`+16.4%` vs stock Crucible EXL3).
+3. **The honest trade-off:** EXL3 `4.10 bpw` + BF16 NVMe Engram retains more weight bits per parameter and keeps Engram tables off RAM (helpful on tighter memory budgets). On a 128 GB Strix Halo, FITQ 2.0 `3.05 bpw` + RAM INT4 Engram fits cleanly with `~25 GiB` free alongside `4 × 262K` FP8 KV, eliminates SSD wear/stutter, and wins decisively on prompt reading and multi-stream throughput.
+
+---
+
 | Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
 | **[NemoChonk Nano (Mistral 5 Nano)](docs/models/nemochonk.md)**<br>MTP-5/3 · `v0.58.2` | **`full-k54`** + lossless native prefill (vision)<br>96 to 128 GB · 1M ctx | **3,472** | **91.6 / 84.9** | **135.8**<br>`--lookup 7` | **205.9 / 191.1**<br>8 streams |
