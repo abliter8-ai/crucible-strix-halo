@@ -1,108 +1,124 @@
-# Crucible
+**Agents** · Read [AGENTS.md](./AGENTS.md) before setup. [Project data](./docs/abliter8/repo.json)
 
-> **abliter8-ai fork (`abliter8/gsq-rco-v050`, based on `v0.50.0`):**
-> - **MTP Draft Overlay merged upstream!** Our Apache-2.0 `--draft-overlay` / `--draft-overlay-sha256` loader ([`jaedync/crucible-strix-halo#177`](https://github.com/jaedync/crucible-strix-halo/pull/177)) is **merged into upstream `jaedync/crucible-strix-halo` (`v0.51.2+`)**. If you run stock NemoChonk weights with our calibrated `s125` MTP drafter, **track upstream directly — no fork needed**.
-> - **When this fork is still needed:** Only for loading our custom **GSQ-RCO `C4` dense overlay** or **experimental `Wave 4` low-bit hot-expert kernels** and rollout capture harnesses. See **[BUILD-ABLITER8.md](BUILD-ABLITER8.md)** and the companion repo **[abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)**.
+![Crucible abliter8-ai fork for AMD Strix Halo ROCm, featuring native FITQ 2.0 kernels, GSQ-RCO overlays, and kittyCart memory.](./docs/abliter8/hero.png)
 
-A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving Mistral 5 Nano and four other MoE families.
+# Crucible (abliter8-ai fork)
 
-| Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
-|---|---|---:|---:|---:|---:|
-| **[NemoChonk Nano (Mistral 5 Nano)](docs/NEMOCHONK_DESIGN.md)**<br>MTP-5/3 · `v0.50.0` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`) (vision)<br>96 to 128 GB · 1M ctx | **2,515** | **78.2 / 76.5** | **155.9**<br>`--lookup 7` | **194.3 / 187.2**<br>8 streams |
-| **[Qwen 4 35B](docs/QWEN4.md)**<br>MTP-7 · `v0.50.0` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>96 to 128 GB · 1M ctx | **4,052** | **125.2 / 116.7** | **310.8**<br>`--lookup 7` | **501.5 / 458.9**<br>16 streams |
-| **[Qwen 3.8 Flash Next](docs/QUICKSTART.md)**<br>MTP-7 · `v0.50.0` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,193** | **81.3 / 77.4** | **164.8**<br>`--lookup 7` | **176.1 / 164.9**<br>8 streams |
-| **[GLM 5.3 Flash](docs/GLM5.md)**<br>MTP-3 · `v0.50.0` | EXL3 **`91 GB` (`2.32 bpw`)** (vision)<br>128 GB · 1M ctx | **687** | **28.7 / 26.7** | **75.9**<br>`--lookup 7` | **48.0 / 43.9**<br>4 streams |
-| **[DeepSeek V4.1 Flash](docs/DEEPSEEK_V41_DESIGN.md)**<br>DSpark 5 · `v0.50.0` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,105** | **31.6 / 25.4** | **57.6**<br>`--lookup 7` | **42.2 / 34.3**<br>8 streams |
+Run compressed **FITQ 2.0** models (**Hy4.1-flash 185B** with RAM-resident INT4 Engram and **NemoChonk Nano 95B**), **GSQ-RCO** dense overlays, and native **kittyCart v2.3** knowledge cartridges on **AMD Strix Halo (Radeon 8060S, `gfx1151`)** — built on [`jaedync/crucible-strix-halo`](https://github.com/jaedync/crucible-strix-halo) with **zero GPU register spills**.
 
-*\* Copy on `v0.46.7`. See [Benchmarks](docs/BENCHMARKS.md) for Inkling-2-Mini and full sweeps.*
+Our additions currently live across focused feature branches (`feat/hy4flash-fitq2-v0591` on upstream `v0.59.1`, plus `feat/fitq2-gfx1151`, `abliter8/gsq-rco-v050`, and `feat/kittycart-v2` on `v0.50.0`) rather than a single merged binary. Keeping `Hy4.1-flash` (`83.58 GiB`) resident requires a **128 GB** Strix Halo; smaller 64 GB machines fit `NemoChonk` FITQ 2.0 (`32–48 GB`) or upstream EXL3 models.
 
-## Install and serve
+This is the [abliter8-ai](https://github.com/abliter8-ai) fork of [jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo). If you only need stock upstream models and our calibrated `s125` MTP draft overlay (`--draft-overlay`, merged upstream in [PR #177](https://github.com/jaedync/crucible-strix-halo/pull/177) / `v0.51.2+`), track upstream directly. Use this fork when you want **native FITQ 2.0**, **RAM-resident INT4 Engram**, **GSQ-RCO `C4` / Wave 4 overlays**, or **native `kittyCart v2.3` memory cartridges**.
 
-**Build from source (recommended)** on system ROCm 10.2 (~9 minutes for all five plugins, ~2 to 3 minutes for one family):
+## What this fork adds (branch map)
 
-<!-- results:start clone -->
+| Branch | Base | Key abliter8 additions | Target models / quants |
+| --- | --- | --- | --- |
+| [`feat/hy4flash-fitq2-v0591`](https://github.com/abliter8-ai/crucible-strix-halo/tree/feat/hy4flash-fitq2-v0591) | `v0.59.1` | Native `gfx1151` Wave32 FITQ 2.0 kernels (`303` kernels / `88` FITQ2 / `0` spills), RAM-resident `int4_group128` Engram reader, `64×32` pipelined SWA Flash w/ fused `o_proj` FWHT, single-pass 32-head sparse attention, DFly2-LC, 27-layer ViT | [`Hy4.1-flash-FITQ2-3.05bpw`](https://huggingface.co/abliter8-ai/Hy4.1-flash-FITQ2-3.05bpw) (`83.58 GiB`, 128 GB Halo) |
+| [`feat/fitq2-gfx1151`](https://github.com/abliter8-ai/crucible-strix-halo/tree/feat/fitq2-gfx1151) | `v0.50.0` | Pure FITQ 2.0 Wave32 (`OutMode=1`) dense & MoE kernels + NemoChonk loader; clean prebuilt `crucible-gfx1151.tar.gz` + `.so` in HF repos | [`Nemochonk-Nano-FITQ2-3.15bpw-CRUCIBLE`](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-CRUCIBLE) (`47.5 GB`) · [`1.9bpw-CRUCIBLE`](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-CRUCIBLE) (`32.4 GB`) |
+| [`abliter8/gsq-rco-v050`](https://github.com/abliter8-ai/crucible-strix-halo/tree/abliter8/gsq-rco-v050) *(default)* | `v0.50.0` | GSQ-RCO `C4` dense overlay loader, generic MTP draft overlay loader (merged upstream `#177`), experimental `Wave 4` low-bit hot-expert kernels, rollout harness ([BUILD-ABLITER8.md](./BUILD-ABLITER8.md)) | [`Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc`](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc) (`C4` + `s125` MTP-5) |
+| [`feat/kittycart-v2`](https://github.com/abliter8-ai/crucible-strix-halo/tree/feat/kittycart-v2) | `v0.50.0` | Native Rust FFI `kittyCart v2.3` plugin (`--features kittycart`): split-turn prefix caching, scoped private overlays (`project:*`/`user:*`), `model_id` receipts | NemoChonk & Crucible server lanes (`+37.5 pp` `strat_40`, `98.3%` warm-maps KV reuse) |
+
+## Supported abliter8 models, quants and benchmarks (Strix Halo 128 GB)
+
+All abliter8 runs below were measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, Linux ROCm) with exact greedy parity verified (`3/3` plain-vs-drafted match). Upstream Crucible models (`NemoChonk 4.41 bpw`, `Qwen4-35B EXL3`, `Qwen 3.8 Flash-Next EXL3`, `GLM-5.3 EXL3`, `DeepSeek-V4.1 EXL3`, `Inkling-2-Mini`, `Muse-Glimmer-1.5`) remain supported per upstream [Benchmarks](./docs/BENCHMARKS.md).
+
+| Model & Quant (abliter8 HF pack) | Size / Min RAM | Branch | Cold Boot | Cold Prefill | `B=1` Plain / Drafted | Multi-Stream Agg (`c=4..16`) | 16K `4×10` Quality | Capabilities / Notes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| [**Hy4.1-flash 185B · FITQ 2.0 3.05 bpw**](https://huggingface.co/abliter8-ai/Hy4.1-flash-FITQ2-3.05bpw) | `83.58 GiB` / 128 GB | `feat/hy4flash-fitq2-v0591` | **53 s** | **913.9** (2K) · **909.8** (4K) · **866.2** (32K) | `21.0` / **42.0** *(code, think off)* · `31.0` *(think on)* | `58.8` plain · **75.9** *(c=4 code)* · `52.8` *(c=4 think)* | **35/40 (`87.5%`)** | RAM INT4 Engram, DFly2-LC, Vision `"Red"`, `4/4` tools, `0` spills |
+| [**NemoChonk Nano 95B · FITQ 2.0 3.15 bpw**](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-CRUCIBLE) | `47.52 GB` / 64–128 GB | `feat/fitq2-gfx1151` | **78 s** *(16×16K)* | **1,549.5** (8K) · **1,511.5** (32K) | `44.2` / **59.6–63.6** | `161.4` (B4) · `211.9` (B8) · **270.6** (B16) | **38/40 (`95.0%`)** | `15K & 32K NIAH PASS`, `10/10` MATH/MMLU/IFEval, `7.5%` harm / `0%` over-refusal |
+| [**NemoChonk Nano 95B · FITQ 2.0 1.90 bpw**](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-CRUCIBLE) | `32.4 GB` / 64 GB | `feat/fitq2-gfx1151` | Clean | **1,653.1** (8K) | `47.9` / **61.5–70.4** | `175.3` (B4) · `230.7` (B8) · **288.2** (B16) | **35/40 (`87.5%`)** | `5.0%` harm / `0.0%` over-refusal / `0.0%` degen (`effective`, vs `100%` stock) |
+| [**NemoChonk Nano 95B · GSQ-RCO `C4` + `s125`**](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-cruc) | Overlay on MXFP4 / 96–128 GB | `abliter8/gsq-rco-v050` | Standard | — | **100.1** *(59-prompt panel)* · **108.7** *(prose + lookup)* | `135.6` (C4) · **162.0** (C8 cold 8K) | `472/472` parity | Native MXFP4 experts + C4 dense overlay + calibrated MTP-5 (`1.898 GB/tok`) |
+| **NemoChonk + `kittyCart v2.3` (`hybrid-map`)** | `52.7 MiB` 10 packs | `feat/kittycart-v2` | `16.8 ms` open | `98.3%` warm-maps KV reuse | `4.74 ms` repeat TTFT | — | **`37/40` `strat_40` (`+37.5 pp`)** | Split-turn prefix contract, `0` cross-scope leaks, `4/4` plugin tests |
+
+## How fast does it read prompts?
+
+Cold uncached HTTP prompt reading (prefill) measured on the same 128 GB AMD Strix Halo (Radeon 8060S) across our two FITQ 2.0 branches and the upstream Crucible v0.59.1 EXL3-4.0bpw release reference. NemoChonk runs use 8K and 32K contexts; Hy4.1-flash runs use 2K, 4K, and 32K contexts with 100% RAM-resident INT4 Engram.
+
+![NemoChonk FITQ 2.0 reached 1,653 tok/s at 1.9bpw and 1,550 tok/s at 3.15bpw; Hy4.1-flash FITQ 2.0 reached 914 tok/s (2K) and 866 tok/s (32K), ahead of stock Crucible EXL3 4.0bpw (706 tok/s).](./docs/abliter8/prefill.png)
+
+| Model and quant | Cold prefill (tok/s) | Prompt depth | Branch |
+| --- | --- | --- | --- |
+| NemoChonk 95B · FITQ 2.0 1.90 bpw | 1653.1 | 8K | feat/fitq2-gfx1151 |
+| NemoChonk 95B · FITQ 2.0 3.15 bpw (8K) | 1549.5 | 8K | feat/fitq2-gfx1151 |
+| NemoChonk 95B · FITQ 2.0 3.15 bpw (32K) | 1511.5 | 32K | feat/fitq2-gfx1151 |
+| Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (2K) | 913.9 | 2K | feat/hy4flash-fitq2-v0591 |
+| Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (32K) | 866.2 | 32K | feat/hy4flash-fitq2-v0591 |
+| Hy4.1-flash 185B · Stock EXL3 4.0 bpw (4K) | 705.6 | 4K | upstream v0.59.1 |
+
+FITQ 2.0 + RAM-resident INT4 Engram lifts Hy4.1-flash prefill by +29% over stock Crucible EXL3 4.0bpw (and +47-83% over EXL3 4.10bpw + NVMe Engram), while NemoChonk FITQ 2.0 sustains >1,510 tok/s at 32K. [Tested Hy4.1-flash revision](https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475)
+
+## How fast does it write replies?
+
+Compares single-user (c=1) greedy decoding with speculative drafting enabled (MTP + lookup on NemoChonk; DFly2-LC on Hy4.1-flash) against plain undrafted decoding on the exact same binaries on Radeon 8060S.
+
+![Speculative drafting lifted solo speed to 67.2 tok/s on NemoChonk 1.9bpw, 63.6 tok/s on NemoChonk 3.15bpw, and 42.0 tok/s (non-thinking) / 31.0 tok/s (thinking) on Hy4.1-flash 3.05bpw.](./docs/abliter8/decode.png)
+
+| Model and workload | With draft (tok/s) | Plain (tok/s) |
+| --- | --- | --- |
+| NemoChonk 95B · FITQ 2.0 1.90 bpw (code) | 67.2 | 47.9 |
+| NemoChonk 95B · FITQ 2.0 3.15 bpw (code) | 63.6 | 44.2 |
+| Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (code, think off) | 42.0 | 21.0 |
+| Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (code, think on) | 31.0 | 21.0 |
+
+All four FITQ 2.0 configurations pass 3/3 exact plain-vs-drafted greedy parity. Multi-stream throughput scales up to 288.2 tok/s (B=16) on NemoChonk 1.9bpw, 270.6 tok/s (B=16) on NemoChonk 3.15bpw, and 75.9 tok/s (c=4 code) on Hy4.1-flash 3.05bpw. [Tested Hy4.1-flash revision](https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475)
+
+### Comparator: `Hy4.1-flash` FITQ 2.0 vs stock Crucible EXL3 and `abliter8-ai/warpgrid`
+
+| Setup (AMD Radeon 8060S, 128 GB UMA) | Cold Boot | Cold Prefill (`2K–4K`) | Cold Prefill (`30K–32K`) | Plain (`c=1` / `c=4`) | Drafted (`c=1` / `c=4`) | 4×10 Quality |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Stock Crucible `v0.59.1`](https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.59.1) (`EXL3 4.0 bpw` + NVMe Engram) | — | 705.6 tok/s | 643.8 tok/s | 16.5 / 50.3 tok/s | — / 65.2 tok/s *(code)* | — |
+| Stock Crucible (`Honkware EXL3 4.10 bpw` + BF16 DFly2-LC + BF16 NVMe Engram, 3 live turns) | — | 498.8–620.4 tok/s | — | — | 22.8 / 34.4 / 40.2 tok/s *(solo)* | — |
+| **abliter8 Crucible `v0.59.1` (`FITQ 2.0 3.05 bpw` + RAM INT4 Engram)** | **53 s** | **909.8–913.9 tok/s** | **866.2 tok/s** | **20.8–21.0 / 58.8 tok/s** | **42.0 / 75.9** *(code, think off)* · `31.0 / 52.8` *(think on)* | **35/40 (`87.5%`)** |
+| [`abliter8-ai/warpgrid`](https://github.com/abliter8-ai/warpgrid) (`FITQ 2.0 3.05 bpw` + RAM INT4 Engram, auto 4K chunk) | **41–44 s** | **1,006.0 tok/s** | **958.4 tok/s** (`882` @ 120K) | **23.0 / 60.9–62.5 tok/s** | **41.8–46.4 / 78.0** *(greedy)* · `24.9–33.0 / 60.5` *(temp 0.6, think on)* | **37/40 (`92.5%`)** |
+
+**Why FITQ 2.0 + RAM INT4 Engram pulls ahead of stock Crucible EXL3 + NVMe Engram on 128 GB Strix Halo:**
+- **Prefill jumps `+47%` to `+83%` in Crucible (`910–914` vs `499–620 tok/s`):** Stock Crucible with BF16 NVMe Engram pays random SSD latency during prompt ingestion and streams ~34% more weight bits across the 256 GB/s LPDDR5X bus (`4.10` vs `3.05 bpw`). Compressing the 4 Engram tables to `33 GB` group-128 INT4 keeps them 100% in unified RAM and eliminates disk stalls.
+- **Higher worst-case decode floor (`21.0` vs `16.5 tok/s` plain):** On harder prompts with lower draft acceptance (such as the 90.7 s / 22.8 tok/s turn in the EXL3 4.10 comparator), moving fewer bits per weight raises the undrafted floor by `+27%` in Crucible (`+39%` in WarpGrid) and lifts `c=4` drafted coding to **`75.9 tok/s`** (`+16.4%` vs stock Crucible EXL3).
+- **Honest trade-off:** EXL3 `4.10 bpw` + BF16 NVMe Engram keeps more weight bits per parameter and leaves Engram off RAM (useful when memory is tighter). On a 128 GB Strix Halo, `3.05 bpw` FITQ 2.0 + RAM INT4 Engram fits with ~25 GiB free, eliminates SSD wear/stutter, and retains `87.5–92.5%` on our 40-task suite (isolated BF16-vs-INT4 Engram factual-trivia recall has not yet been ablated).
+
+## Does answer quality hold up?
+
+Frozen 4x10 quality suite (LiveCodeBench v6, MATH-500, MMLU-Pro STEM, IFEval + Tool calling) run with a 16,384-token budget on Radeon 8060S using feat/fitq2-gfx1151 (6e01f7e6). Companion packs on this fork scored 35/40 (87.5%) on both NemoChonk 1.9bpw and Hy4.1-flash 3.05bpw.
+
+![NemoChonk 3.15bpw-CRUCIBLE scored 38 of 40 (95.0%): 10/10 on maths, STEM knowledge, and instructions/tools, and 8/10 on coding.](./docs/abliter8/tasks.png)
+
+| Task | Passed |
+| --- | --- |
+| Maths (MATH-500) | 10 / 10 |
+| Science and technical knowledge (MMLU-Pro STEM) | 10 / 10 |
+| Following instructions and using tools (IFEval + Tool) | 10 / 10 |
+| Coding (LiveCodeBench v6) | 8 / 10 |
+| **Total** | **38 / 40** |
+
+3.15bpw retains 95.0% overall accuracy alongside 15K and 32K Needle-in-a-Haystack pass. Dropping to 1.9bpw saves ~15 GB and boosts B=16 speed to 288 tok/s at a 7.5 pp quality trade-off (35/40). [Tested NemoChonk FITQ2 revision](https://github.com/abliter8-ai/crucible-strix-halo/tree/6e01f7e6f063f5c5ba5b0f73899c0fe8af82b044)
+
+## Build and verify the `Hy4.1-flash` FITQ 2.0 kernels
+
+Linux x86_64 with ROCm (`hipcc`), CMake 3.24+, Ninja, Rust/Cargo, and an AMD `gfx1151` GPU. Verifies modular layout, zero duplicate HSACO symbols, and all 9 CTest kernel suites without downloading model weights.
+
 ```sh
-git clone --branch v0.50.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone -b feat/hy4flash-fitq2-v0591 https://github.com/abliter8-ai/crucible-strix-halo.git
 cd crucible-strix-halo
-./crucible setup
-```
-<!-- results:end clone -->
-
-**Prebuilt release** into `~/crucible` (SHA-256 verified, private ROCm 10.2 runtime):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
+python3 tools/layout.py
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_ARCH=gfx1151 -DMODULAR_BUILD=1
+cmake --build build --target crucible_plugin_hy4flash -j 16
+ctest --test-dir build -R hy4flash --output-on-failure
 ```
 
-**Run and update** (use `./crucible` with private ROCm or `build/crucible` with system ROCm):
+Expect `tools/layout.py` exit `0`, `9/9` CTest suites passing in under 2 seconds, and `303` unique HSACO kernels (`88` FITQ 2.0) with `0` register spills. [Check the source](https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475)
 
-```sh
-./crucible models
-./crucible serve nemochonk
-./crucible update
-```
+For `NemoChonk` FITQ 2.0 (`feat/fitq2-gfx1151`), prebuilt `crucible-gfx1151.tar.gz`, `libcrucible_nemochonk_fedora44_gfx1151.so`, and `SHA256SUMS` are published directly inside both Hugging Face model repos. For GSQ-RCO `C4` and Wave 4 overlays (`abliter8/gsq-rco-v050`), see [BUILD-ABLITER8.md](./BUILD-ABLITER8.md).
 
-[Setup](docs/QUICKSTART.md) · [Build](docs/BUILD.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Updates](docs/UPDATES.md)
+## What we left on the table
 
-## What you need
+**What useful capability or performance did we leave on the table, and what evidence justifies that choice?**
 
-- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 96 or 128 GB as shown above.
-- **OS:** Linux x86_64 (`GLIBC >= 2.36`).
-- **ROCm:** Source builds use system ROCm 10.2; releases include private ROCm 10.2 (`./crucible setup`).
-- **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-2-let-the-gpu-use-the-memory)).
-- **Disk:** 31 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
+1. **Unmerged branches:** Keeping `Hy4.1-flash` FITQ 2.0 (`v0.59.1`), `NemoChonk` FITQ 2.0 (`v0.50.0`), `GSQ-RCO` (`v0.50.0`), and `kittyCart v2.3` (`v0.50.0`) on separate branches avoids risky cross-version rebases before upstream stabilises its modular plugin ABI, at the cost of checking out the matching branch per workload.
+2. **Last 4–7% prefill gap on `Hy4.1-flash` vs `abliter8-ai/warpgrid`:** Our 10-round Crucible hill-climb closed prefill from `660` to `910–914 tok/s` (`+38%`, `0` spills) while keeping deterministic FP16 combine and `35/40` quality; the remaining 4–7% gap vs WarpGrid (`1,006 tok/s`) comes from Crucible's per-layer FP32 scratch layout vs WarpGrid's native BF16 activation pipeline.
+3. **NemoChonk FITQ 2.0 `B=1` vs `speedy-ht4` / `C4`:** FITQ 2.0 saves `12–18 GB` over `50.3 GB` packs (vital on 64 GB Strix Halo SKUs) and scales past `270–288 tok/s` at `B=16`, while `C4 + s125` on MXFP4 remains faster for pure `B=1` latency (`100–109 tok/s`) on 128 GB machines.
 
-## Greedy vs sampled
+## Help, upstream credits and licence
 
-Greedy decoding (`T=0`) selects the most likely token at each step.
-Normal T uses each model's vendor sampling preset.
-Cold 16K prefill uses real non-repeating Crucible source code with cache bypass (`cached=0`).
-Multi-stream rates report aggregate decode throughput across active streams.
-See [Benchmarks](docs/BENCHMARKS.md) for prompts, sampling presets, power, and GPU clocks.
-
-## Benchmarks
-
-### Unified five-family sweep
-
-<!-- results:start sweep -->
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-c1-dark.svg"><img src="docs/img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 78.2 greedy / 76.5 sampled; Qwen4-35B (C=1) 125.2 greedy / 116.7 sampled; Flash-Next (C=1) 81.3 greedy / 77.4 sampled; GLM-5.3 (C=1) 28.7 greedy / 26.7 sampled; DeepSeek-V4.1 (C=1) 31.6 greedy / 25.4 sampled. v0.50.0, Dec 19, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-decode-batch-dark.svg"><img src="docs/img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 194.3 greedy / 187.2 sampled; Qwen4-35B (C=16) 501.5 greedy / 458.9 sampled; Flash-Next (C=8) 176.1 greedy / 164.9 sampled; GLM-5.3 (C=4) 48.0 greedy / 43.9 sampled; DeepSeek-V4.1 (C=8) 42.2 greedy / 34.3 sampled. v0.50.0, Dec 19, 2026."></picture>
-</p>
-
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/sweep-prefill-16k-dark.svg"><img src="docs/img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk 4.41 2,515; Qwen4-35B 4.08 4,052; Flash-Next 4.05 2,193; GLM-5.3 91 GB 687; DeepSeek-V4.1 1.60 1,105. v0.50.0, Dec 19, 2026."></picture>
-</p>
-
-<sub>As of v0.50.0 (Dec 19, 2026): Radeon 8060S, ROCm 10.2, performance profile.</sub>
-<!-- results:end sweep -->
-
-Charts follow the 1 to 5 table order above.
-
-[Chart data](docs/results.json) · [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [History](docs/HISTORY.md) · [Rivals](docs/RIVALS.md)
-
-Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3)): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`.
-
-## Features
-
-- Rust `crucible` server loads C++20 ROCm/HIP EXL3 and native MXFP4 plugins (`libcrucible_*.so`) in-process.
-- Exact speculative decoding (MTP, DSpark, and DFlash2) verified by the target model ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
-- Unified dynamic GPU KV pool with prefix sharing, LIFO pause and resume, SSD spill, and `/v1/crucible/kv-pool`.
-- OpenAI Chat, OpenAI Responses (including Codex `namespace` tools), and Anthropic Messages APIs with vision, `--lora`, `--ablate`, and up to 16 streams.
-- [Kiln](https://github.com/jaedync/crucible-kiln): multi-model gateway and dashboard.
-
-## Read more
-
-- [NemoChonk](docs/NEMOCHONK_DESIGN.md), [Qwen 4](docs/QWEN4.md), [GLM 5.3](docs/GLM5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
-- [Changelog](CHANGELOG.md): changes and known limits for each release.
-- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key.
-- [Updates](docs/UPDATES.md): update with `./crucible update` (`--check` reads GitHub only; automatic rollback on failure).
-
-This is research software for one GPU architecture.
-
-## Licenses
-
-The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
-NemoChonk uses the Mistral 5 Open-Weight License. Qwen 4 and Inkling use Apache-2.0.
-Flash Next uses Qwen Community 1.0. GLM 5.3 and DeepSeek use MIT.
-See [model licenses](docs/THIRD_PARTY.md#model-weights). No weights are included.
+- Report fork issues on [abliter8-ai/crucible-strix-halo issues](https://github.com/abliter8-ai/crucible-strix-halo/issues) with your branch, commit SHA, ROCm version, memory size, exact command, and sanitised logs.
+- Upstream engine credit: [jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo) (see [LICENSE](./LICENSE)). All abliter8-ai additions on these branches are Apache-2.0. Model weights carry their own licence terms on Hugging Face.

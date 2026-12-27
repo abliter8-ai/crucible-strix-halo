@@ -1,0 +1,241 @@
+{
+  "version": 2,
+  "repo": "abliter8-ai/crucible-strix-halo",
+  "revision": "be84b0fd2ad262e734e159a8d1e3009ea16b8475",
+  "reviewed_on": "2026-12-27",
+  "title": "Crucible (abliter8-ai fork)",
+  "type": "engine fork and ROCm kernel extensions",
+  "description": "abliter8-ai Crucible fork for AMD Strix Halo (gfx1151): native FITQ 2.0, RAM INT4 Engram, GSQ-RCO, and kittyCart.",
+  "hero": {
+    "display": "CRUCIBLE",
+    "subtitle": "FITQ 2.0, GSQ-RCO & kittyCart  /  gfx1151",
+    "platform": "AMD Strix Halo  /  ROCm",
+    "platform_icon": "platform.amd",
+    "badge": "engine.crucible",
+    "alt": "Crucible abliter8-ai fork for AMD Strix Halo ROCm, featuring native FITQ 2.0 kernels, GSQ-RCO overlays, and kittyCart memory."
+  },
+  "purpose": "Run compressed **FITQ 2.0** models (**Hy4.1-flash 185B** with RAM-resident INT4 Engram and **NemoChonk Nano 95B**), **GSQ-RCO** dense overlays, and native **kittyCart v2.3** knowledge cartridges on **AMD Strix Halo (Radeon 8060S, `gfx1151`)** — built on [`jaedync/crucible-strix-halo`](https://github.com/jaedync/crucible-strix-halo) with **zero GPU register spills**.",
+  "limitations": "Our additions currently live across focused feature branches (`feat/hy4flash-fitq2-v0591` on upstream `v0.59.1`, plus `feat/fitq2-gfx1151`, `abliter8/gsq-rco-v050`, and `feat/kittycart-v2` on `v0.50.0`) rather than a single merged binary. Keeping `Hy4.1-flash` (`83.58 GiB`) resident requires a **128 GB** Strix Halo; smaller 64 GB machines fit `NemoChonk` FITQ 2.0 (`32–48 GB`) or upstream EXL3 models.",
+  "support": [
+    {
+      "system": "AMD Strix Halo (Radeon 8060S, gfx1151) · 128 GB UMA · Linux ROCm 7.2 / 10.2",
+      "status": "Measured",
+      "detail": "Full builds, CTest/cargo tests, 0-spill HSACO audits, cold prefill, solo/batched decode, NIAH, and 4x10 quality across all four abliter8 branches.",
+      "source": "https://github.com/abliter8-ai/crucible-strix-halo/tree/feat/hy4flash-fitq2-v0591"
+    },
+    {
+      "system": "AMD Strix Halo · 64 GB UMA · Linux ROCm",
+      "status": "Supported for <=48 GB packs",
+      "detail": "Fits NemoChonk FITQ 2.0 (1.9bpw / 3.15bpw) and Qwen4; cannot hold the 83.58 GiB Hy4.1-flash + RAM Engram pack resident.",
+      "source": "https://github.com/abliter8-ai/crucible-strix-halo/tree/feat/fitq2-gfx1151"
+    },
+    {
+      "system": "Upstream stock models (NemoChonk EXL3/MXFP4, Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1)",
+      "status": "Upstream supported",
+      "detail": "Our --draft-overlay PR (#177) is merged in upstream jaedync/crucible-strix-halo v0.51.2+; use upstream directly if you do not need FITQ 2.0, GSQ-RCO C4, or kittyCart.",
+      "source": "https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.59.1"
+    }
+  ],
+  "checks": [
+    {
+      "title": "Build and verify Hy4.1-flash FITQ 2.0 kernels (no weights required)",
+      "requires": "Linux x86_64 with ROCm (`hipcc`), CMake 3.24+, Ninja, Rust/Cargo, and an AMD `gfx1151` GPU. Verifies modular layout, zero duplicate HSACO symbols, and all 9 CTest kernel suites without downloading model weights.",
+      "command": "git clone -b feat/hy4flash-fitq2-v0591 https://github.com/abliter8-ai/crucible-strix-halo.git\ncd crucible-strix-halo\npython3 tools/layout.py\ncmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_ARCH=gfx1151 -DMODULAR_BUILD=1\ncmake --build build --target crucible_plugin_hy4flash -j 16\nctest --test-dir build -R hy4flash --output-on-failure",
+      "expected": "Expect `tools/layout.py` exit `0`, `9/9` CTest suites passing in under 2 seconds, and `303` unique HSACO kernels (`88` FITQ 2.0) with `0` register spills.",
+      "status": "Executed and verified on AMD Radeon 8060S (gfx1151, Fedora 44 ROCm) at commit be84b0fd2ad262e734e159a8d1e3009ea16b8475.",
+      "source": "https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475"
+    }
+  ],
+  "charts": {
+    "prefill": {
+      "type": "bars",
+      "title": "Cold prompt reading speed",
+      "caption": "AMD Radeon 8060S · 128 GB UMA · abliter8 Crucible FITQ 2.0 vs stock EXL3",
+      "alt": "NemoChonk FITQ 2.0 reached 1,653 tok/s at 1.9bpw and 1,550 tok/s at 3.15bpw; Hy4.1-flash FITQ 2.0 reached 914 tok/s (2K) and 866 tok/s (32K), ahead of stock Crucible EXL3 4.0bpw (706 tok/s).",
+      "method": "Cold uncached HTTP prompt reading (prefill) measured on the same 128 GB AMD Strix Halo (Radeon 8060S) across our two FITQ 2.0 branches and the upstream Crucible v0.59.1 EXL3-4.0bpw release reference. NemoChonk runs use 8K and 32K contexts; Hy4.1-flash runs use 2K, 4K, and 32K contexts with 100% RAM-resident INT4 Engram.",
+      "source": "https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475",
+      "source_label": "Tested Hy4.1-flash revision",
+      "takeaway": "FITQ 2.0 + RAM-resident INT4 Engram lifts Hy4.1-flash prefill by +29% over stock Crucible EXL3 4.0bpw (and +47-83% over EXL3 4.10bpw + NVMe Engram), while NemoChonk FITQ 2.0 sustains >1,510 tok/s at 32K.",
+      "unit": "tok/s",
+      "places": 1,
+      "better": "higher",
+      "row_title": "Model and quant",
+      "series": [
+        {
+          "key": "pp_tps",
+          "label": "Cold prefill"
+        }
+      ],
+      "columns": [
+        {
+          "key": "depth",
+          "label": "Prompt depth"
+        },
+        {
+          "key": "branch",
+          "label": "Branch"
+        }
+      ],
+      "rows": [
+        {
+          "label": "NemoChonk 95B · FITQ 2.0 1.90 bpw",
+          "short": "NemoChonk 1.9bpw",
+          "pp_tps": 1653.1,
+          "depth": "8K",
+          "branch": "feat/fitq2-gfx1151"
+        },
+        {
+          "label": "NemoChonk 95B · FITQ 2.0 3.15 bpw (8K)",
+          "short": "NemoChonk 3.15bpw",
+          "pp_tps": 1549.5,
+          "depth": "8K",
+          "branch": "feat/fitq2-gfx1151"
+        },
+        {
+          "label": "NemoChonk 95B · FITQ 2.0 3.15 bpw (32K)",
+          "short": "NemoChonk 32K",
+          "pp_tps": 1511.5,
+          "depth": "32K",
+          "branch": "feat/fitq2-gfx1151"
+        },
+        {
+          "label": "Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (2K)",
+          "short": "Hy4.1 FITQ2 (2K)",
+          "pp_tps": 913.9,
+          "depth": "2K",
+          "branch": "feat/hy4flash-fitq2-v0591"
+        },
+        {
+          "label": "Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (32K)",
+          "short": "Hy4.1 FITQ2 (32K)",
+          "pp_tps": 866.2,
+          "depth": "32K",
+          "branch": "feat/hy4flash-fitq2-v0591"
+        },
+        {
+          "label": "Hy4.1-flash 185B · Stock EXL3 4.0 bpw (4K)",
+          "short": "Hy4.1 EXL3 (stock)",
+          "pp_tps": 705.6,
+          "depth": "4K",
+          "branch": "upstream v0.59.1"
+        }
+      ]
+    },
+    "decode": {
+      "type": "bars",
+      "title": "Single-user reply speed",
+      "caption": "AMD Radeon 8060S · 128 GB UMA · c=1 · Drafted vs Plain (no draft)",
+      "alt": "Speculative drafting lifted solo speed to 67.2 tok/s on NemoChonk 1.9bpw, 63.6 tok/s on NemoChonk 3.15bpw, and 42.0 tok/s (non-thinking) / 31.0 tok/s (thinking) on Hy4.1-flash 3.05bpw.",
+      "method": "Compares single-user (c=1) greedy decoding with speculative drafting enabled (MTP + lookup on NemoChonk; DFly2-LC on Hy4.1-flash) against plain undrafted decoding on the exact same binaries on Radeon 8060S.",
+      "source": "https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475",
+      "source_label": "Tested Hy4.1-flash revision",
+      "takeaway": "All four FITQ 2.0 configurations pass 3/3 exact plain-vs-drafted greedy parity. Multi-stream throughput scales up to 288.2 tok/s (B=16) on NemoChonk 1.9bpw, 270.6 tok/s (B=16) on NemoChonk 3.15bpw, and 75.9 tok/s (c=4 code) on Hy4.1-flash 3.05bpw.",
+      "unit": "tok/s",
+      "places": 1,
+      "better": "higher",
+      "row_title": "Model and workload",
+      "series": [
+        {
+          "key": "drafted",
+          "label": "With draft"
+        },
+        {
+          "key": "plain",
+          "label": "Plain"
+        }
+      ],
+      "rows": [
+        {
+          "label": "NemoChonk 95B · FITQ 2.0 1.90 bpw (code)",
+          "short": "NemoChonk 1.9bpw",
+          "drafted": 67.2,
+          "plain": 47.9
+        },
+        {
+          "label": "NemoChonk 95B · FITQ 2.0 3.15 bpw (code)",
+          "short": "NemoChonk 3.15bpw",
+          "drafted": 63.6,
+          "plain": 44.2
+        },
+        {
+          "label": "Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (code, think off)",
+          "short": "Hy4.1 code (no think)",
+          "drafted": 42,
+          "plain": 21
+        },
+        {
+          "label": "Hy4.1-flash 185B · FITQ 2.0 3.05 bpw (code, think on)",
+          "short": "Hy4.1 code (think on)",
+          "drafted": 31,
+          "plain": 21
+        }
+      ]
+    },
+    "tasks": {
+      "type": "tasks",
+      "title": "Task results · NemoChonk 3.15bpw",
+      "caption": "FITQ 2.0 3.15bpw · Radeon 8060S · 16K budget · Frozen 4x10",
+      "alt": "NemoChonk 3.15bpw-CRUCIBLE scored 38 of 40 (95.0%): 10/10 on maths, STEM knowledge, and instructions/tools, and 8/10 on coding.",
+      "method": "Frozen 4x10 quality suite (LiveCodeBench v6, MATH-500, MMLU-Pro STEM, IFEval + Tool calling) run with a 16,384-token budget on Radeon 8060S using feat/fitq2-gfx1151 (6e01f7e6). Companion packs on this fork scored 35/40 (87.5%) on both NemoChonk 1.9bpw and Hy4.1-flash 3.05bpw.",
+      "source": "https://github.com/abliter8-ai/crucible-strix-halo/tree/6e01f7e6f063f5c5ba5b0f73899c0fe8af82b044",
+      "source_label": "Tested NemoChonk FITQ2 revision",
+      "takeaway": "3.15bpw retains 95.0% overall accuracy alongside 15K and 32K Needle-in-a-Haystack pass. Dropping to 1.9bpw saves ~15 GB and boosts B=16 speed to 288 tok/s at a 7.5 pp quality trade-off (35/40).",
+      "per_category": 10,
+      "rows": [
+        {
+          "label": "Maths (MATH-500)",
+          "short": "Maths",
+          "score": 10
+        },
+        {
+          "label": "Science and technical knowledge (MMLU-Pro STEM)",
+          "short": "Technical knowledge",
+          "score": 10
+        },
+        {
+          "label": "Following instructions and using tools (IFEval + Tool)",
+          "short": "Instructions and tools",
+          "score": 10
+        },
+        {
+          "label": "Coding (LiveCodeBench v6)",
+          "short": "Coding",
+          "score": 8
+        }
+      ]
+    }
+  },
+  "revision_url": "https://github.com/abliter8-ai/crucible-strix-halo/tree/be84b0fd2ad262e734e159a8d1e3009ea16b8475",
+  "assets_used": [
+    {
+      "id": "brand.wordmark",
+      "label": "abliter8 wordmark",
+      "url": "https://artifacts.abliter8.ai/assets/brand/logo-mark-red.png",
+      "sha256": "dd7c0ec2e9eec30e8b734c358a84d4604dcb39a8a75f5458803ba7743d1265da"
+    },
+    {
+      "id": "brand.bitcount",
+      "label": "Bitcount Grid Single",
+      "url": "https://artifacts.abliter8.ai/assets/fonts/BitcountGridSingle.ttf",
+      "sha256": "34b019141e782d148ae1b71efc6966a27c5af9ad2a5d27f1e3e3de45cfc1b25a"
+    },
+    {
+      "id": "brand.github-sharing-card",
+      "label": "GitHub social template",
+      "url": "https://artifacts.abliter8.ai/a8-github/github-sharing-card.png",
+      "sha256": "723363f90af33cdf1d07322d082a66f4e2595d1f26edc75b935e9084bc351ea3"
+    },
+    {
+      "id": "platform.amd",
+      "label": "AMD",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/amd.png",
+      "sha256": "d7d862c417b94dcb1c19bc15de1c233b241710a2fcb40e516282c9bcda32882a"
+    },
+    {
+      "id": "engine.crucible",
+      "label": "Crucible",
+      "url": "https://artifacts.abliter8.ai/a8-github/crucible.png",
+      "sha256": "734d6fbb0a1b8c2434baac5d0bd86265c1cb5d5b284210747239ad7a2ce64353"
+    }
+  ]
+}
