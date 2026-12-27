@@ -29,7 +29,7 @@ std::string SpillIdentity(const Options& o, h::Hy4GpuWeights& weights, const h::
     if (!o.mtp.empty()) files.insert(o.mtp);
     else if (fs::exists(root / "mtp.safetensors")) files.insert(root / "mtp.safetensors");
   }
-  const auto tables = h::engram_ssd::Resolve(root, o.engram_dir);
+  const auto tables = h::engram_ssd::Resolve(root, o.engram_dir, weights.config.fitq2, &weights.Checkpoint());
   files.insert(tables.files.begin(), tables.files.end());
   Sha256 hash;
   for (const auto& file : files) {
@@ -41,7 +41,8 @@ std::string SpillIdentity(const Options& o, h::Hy4GpuWeights& weights, const h::
     hash.Update(reinterpret_cast<const uint8_t*>(identity), sizeof(identity));
   }
   return "hy4flash|pack=" + hash.HexDigest() + "|map=" + std::to_string(reader.Hash()) +
-         (reader.Packed() ? "|k4" : "|bf16") + "|draft=" + std::to_string(weights.draft_bytes);
+         (reader.Fitq2Int4() ? "|fitq2int4" : reader.Packed() ? "|k4" : "|bf16") + "|draft=" +
+         std::to_string(weights.draft_bytes);
 }
 
 Hy4FlashPagedKvOptions PoolOptions(const SessionConfig& sc, const h::Hy4ArenaPlan& plan, bool exact,

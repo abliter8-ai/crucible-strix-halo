@@ -27,8 +27,11 @@ class InspectionSession final : public Hy4Session {
 static bool HasDraft(const Options& opts, const std::filesystem::path& root) {
   if (!opts.load.mtp_window) return false;
   if (!opts.mtp.empty()) return std::filesystem::is_regular_file(opts.mtp);
-  if (std::filesystem::is_regular_file(root / "model.safetensors.index.json") &&
-      st::Checkpoint(root.string()).Has("model.dfly_layers.final_norm.weight")) return true;
+  if (std::filesystem::is_regular_file(root / "model.safetensors.index.json")) {
+    const st::Checkpoint ck(root.string());
+    if (ck.Has("model.dfly_layers.final_norm.weight") || ck.Has("model.dfly_layers.final_norm.weight.data"))
+      return true;
+  }
   return std::filesystem::is_regular_file(root / "mtp.safetensors");
 }
 
@@ -37,14 +40,16 @@ class Inspector final : public EngineBackend {
   explicit Inspector(const Options& opts) : opts_(opts) {
     const std::filesystem::path root(opts.load.checkpoint);
     const auto config = h::ParseConfig(h::ReadConfig((root / "config.json").string()));
-    if (!config.exl3) throw Failure(CRUCIBLE_E_CONFIG, "hy4flash: the target must use EXL3");
+    if (!config.exl3 && !config.fitq2)
+      throw Failure(CRUCIBLE_E_CONFIG, "hy4flash: the target must use EXL3 or FITQ 2.0");
+    fitq2_ = config.fitq2;
     info_ = ModelInfo(opts, opts.vision, HasDraft(opts, root));
   }
   EngineInfo Info() const override { return info_; }
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& sc) override {
     const auto draft = opts_.mtp.empty() ? h::kExl3DraftBytes : h::kBf16DraftBytes;
     const auto plan = Arena(opts_, sc, h::kHonkwareTextBytes, info_.has_vision ? h::kPackedVisionBytes : 0,
-                            info_.max_spec ? draft : 0, 6);
+                            info_.max_spec ? draft : 0, fitq2_ ? 0 : 6);
     if (!plan.fits()) throw Failure(CRUCIBLE_E_REFUSED, std::string(plan.refusal));
     return std::make_unique<InspectionSession>(SessionInfo{sc.slots, info_.context, info_.prefill_rows});
   }
@@ -52,6 +57,7 @@ class Inspector final : public EngineBackend {
   void CopyLogits(int, int, float*) override { InspectionSession::Refuse(); }
  private:
   Options opts_;
+  bool fitq2_ = false;
   EngineInfo info_;
 };
 

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -110,6 +111,22 @@ class Shard {
  public:
   explicit Shard(const Path& path, bool external = false)
       : file_(path, external), size_(file_.Size()), json_(Header()), fields_(json_) {}
+  Shard(const Shard&) = delete;
+  Shard& operator=(const Shard&) = delete;
+  ~Shard() {
+    if (mapped_) ::munmap(mapped_, size_);
+  }
+
+  const uint8_t* MapRam() {
+    if (!mapped_) {
+      void* p = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, file_.fd, 0);
+      if (p == MAP_FAILED)
+        throw std::system_error(errno, std::generic_category(), "Hy4.1: mmap FITQ2 Engram shard");
+      mapped_ = p;
+      (void)::madvise(mapped_, size_, MADV_WILLNEED);
+    }
+    return static_cast<const uint8_t*>(mapped_);
+  }
 
   int Fd() const { return file_.fd; }
   const config::Fields& Fields() const { return fields_; }
@@ -164,6 +181,7 @@ class Shard {
   std::string json_;
   config::Fields fields_;  // Views into json_.
   std::vector<std::pair<int64_t, int64_t>> ranges_;
+  void* mapped_ = nullptr;
 };
 
 inline std::string LayerKey(int i) {
@@ -172,7 +190,7 @@ inline std::string LayerKey(int i) {
 inline std::string TableKey(int i) { return LayerKey(i) + "multi_head_embedding.embedding."; }
 
 struct Layout {
-  bool packed = false, manifest = false;
+  bool packed = false, manifest = false, fitq2_int4 = false;
   std::array<Path, kEngramLayerCount> files;
 };
 
@@ -214,8 +232,23 @@ inline Layout ReadManifest(const Path& root) {
   return layout;
 }
 
-inline Layout Resolve(const Path& root, const Path& external) {
+inline Layout Resolve(const Path& root, const Path& external, bool fitq2 = false,
+                      const st::Checkpoint* index = nullptr) {
   Layout layout;
+  if (fitq2 && external.empty()) {
+    std::optional<st::Checkpoint> local;
+    if (!index) index = &local.emplace(root.string());
+    layout.fitq2_int4 = true;
+    for (int i = 0; i < kEngramLayerCount; ++i) {
+      const auto qkey = TableKey(i) + "weight.qweight.data";
+      const auto skey = TableKey(i) + "weight.scales.data";
+      Require(index->Has(qkey) && index->Has(skey), qkey);
+      const auto& qfile = index->IndexMap().at(qkey);
+      Require(qfile == index->IndexMap().at(skey), skey);
+      layout.files[i] = index->PathOf(qfile);
+    }
+    return layout;
+  }
   if (!external.empty()) {
     constexpr std::array ids{"00102", "00072", "00040", "00001"};
     int found = 0;
@@ -239,6 +272,8 @@ struct Layer {
   int fd = -1;
   int64_t rows = 0;
   uint64_t offset = 0;
+  const uint8_t* int4_q = nullptr;
+  const uint16_t* int4_scale = nullptr;
   EngramHash hash;
   Moduli offsets{};
   EngramRows bias{};
@@ -265,8 +300,9 @@ struct Layer {
 // The token map comes from the backbone, not from the optional BF16 directory.
 inline EngramHash ReadHash(const st::Checkpoint& index, const Hy4FlashConfig& cfg, int i,
                            std::map<Path, Shard>& backbone) {
-  const auto key = LayerKey(i) + "lookup_table";
-  Require(index.Has(key), key);
+  const auto base_key = LayerKey(i) + "lookup_table";
+  const auto key = index.Has(base_key) ? base_key : base_key + ".data";
+  Require(index.Has(key), base_key);
   const Path path = index.PathOf(index.IndexMap().at(key));
   auto& shard = backbone.try_emplace(path, path).first->second;
   const config::Fields tensor(shard.Fields().Get(key));
@@ -288,12 +324,12 @@ class Hy4EngramReader {
 
   Hy4EngramReader(const Hy4FlashConfig& cfg, const std::filesystem::path& model_dir,
                   const std::filesystem::path& external_dir = {}, const st::Checkpoint* index = nullptr) {
-    const auto layout = engram_ssd::Resolve(model_dir, external_dir);
     std::optional<st::Checkpoint> local;
     if (!index) index = &local.emplace(model_dir.string());
+    const auto layout = engram_ssd::Resolve(model_dir, external_dir, cfg.fitq2, index);
     std::map<engram_ssd::Path, engram_ssd::Shard> backbone;
     Sha256 digest;
-    const uint8_t format = layout.packed ? 4 : 16;
+    const uint8_t format = layout.fitq2_int4 ? 5 : layout.packed ? 4 : 16;
     digest.Update(&format, sizeof(format));
     for (int i = 0; i < kEngramLayerCount; ++i) {
       auto& layer = layers_[i];
@@ -307,13 +343,23 @@ class Hy4EngramReader {
       layer.fd = table.Fd();
       layer.rows = cfg.Rows(i);
       const auto key = engram_ssd::TableKey(i);
-      if (layout.packed) layer.BindPacked(table, key);
+      if (layout.fitq2_int4) {
+        const auto q_off = table.Bind(key + "weight.qweight.data", "U8", {layer.rows, kChannels / 2},
+                                      uint64_t(layer.rows) * (kChannels / 2));
+        const auto s_off = table.Bind(key + "weight.scales.data", "F16", {layer.rows, 1},
+                                      uint64_t(layer.rows) * sizeof(uint16_t));
+        const uint8_t* base_ptr = table.MapRam();
+        layer.int4_q = base_ptr + q_off;
+        layer.int4_scale = reinterpret_cast<const uint16_t*>(base_ptr + s_off);
+      } else if (layout.packed) layer.BindPacked(table, key);
       else layer.offset = table.Bind(key + "weight", "BF16", {layer.rows, kChannels},
                                      layer.rows * sizeof(engram_ssd::DenseCache::Row));
     }
     const auto id = digest.Digest();
     std::memcpy(&hash_, id.data(), sizeof(hash_));
-    if (layout.packed) {
+    if (layout.fitq2_int4) {
+      fitq2_int4_ = true;
+    } else if (layout.packed) {
       tables_.at(layout.files[0]).CheckPackedMetadata(cfg);
       packed_ = std::make_unique_for_overwrite<engram_ssd::PackedCache>();
     } else {
@@ -321,8 +367,9 @@ class Hy4EngramReader {
     }
   }
 
-  bool IsOpen() const noexcept { return packed_ || dense_; }
+  bool IsOpen() const noexcept { return fitq2_int4_ || packed_ || dense_; }
   bool Packed() const noexcept { return bool(packed_); }
+  bool Fitq2Int4() const noexcept { return fitq2_int4_; }
   uint64_t Hash() const noexcept { return hash_; }
   const auto& Layers() const noexcept { return layers_; }
 
@@ -330,7 +377,7 @@ class Hy4EngramReader {
   RowStats Stats() const noexcept {
     return {io_.hits.load(std::memory_order_relaxed), io_.pread_calls.load(std::memory_order_relaxed),
             io_.pread_bytes.load(std::memory_order_relaxed), io_.advice_calls.load(std::memory_order_relaxed),
-            Packed() ? sizeof(*packed_) : sizeof(*dense_)};
+            fitq2_int4_ ? 0 : (Packed() ? sizeof(*packed_) : sizeof(*dense_))};
   }
 
   std::vector<int64_t> Hashes(std::span<const TokenWindow> windows) const {
@@ -358,6 +405,7 @@ class Hy4EngramReader {
     if (row == kMasked) return true;
     const auto& layer = layers_[slot];
     if (row < 0 || row >= layer.rows) return false;
+    if (fitq2_int4_) return true;
     if (Packed() ? packed_->Find(slot, row, nullptr) : dense_->Find(slot, row, nullptr)) return true;
     const size_t width = Packed() ? sizeof(engram_ssd::PackedCache::Row) : sizeof(engram_ssd::DenseCache::Row);
     io_.advice_calls.fetch_add(1, std::memory_order_relaxed);
@@ -372,6 +420,17 @@ class Hy4EngramReader {
       return;
     }
     if (row < 0 || row >= layer.rows) throw std::out_of_range("Hy4.1: Engram row");
+    if (fitq2_int4_) {
+      const uint8_t* qrow = layer.int4_q + size_t(row) * (kChannels / 2);
+      const float scale = exl3_host::HalfBitsToF32(layer.int4_scale[row]);
+      for (int j = 0; j < kChannels / 2; ++j) {
+        const uint8_t b = qrow[j];
+        dst[2 * j + 0] = float(int(b & 0x0Fu) - 8) * scale;
+        dst[2 * j + 1] = float(int(b >> 4) - 8) * scale;
+      }
+      io_.hits.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     if (Packed()) {
       const auto words = Read(*packed_, slot, row);
       const auto& offsets = layer.offsets;
@@ -400,6 +459,7 @@ class Hy4EngramReader {
     return std::bit_cast<std::array<uint16_t, Bytes / 2>>(raw);
   }
 
+  bool fitq2_int4_ = false;
   uint64_t hash_ = 0;
   std::map<engram_ssd::Path, engram_ssd::Shard> tables_;
   std::array<engram_ssd::Layer, kEngramLayerCount> layers_;

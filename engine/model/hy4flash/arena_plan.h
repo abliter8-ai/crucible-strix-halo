@@ -189,7 +189,8 @@ constexpr Hy4ArenaPlan PlanArena(const Hy4ArenaRequest& r) {
       r.pooled_tokens > r.slots * r.context_tokens) return refuse("invalid slot, context or pass size");
   if (!Hy4ValidTier(r.kv_tier) || !IsValidHy4FlashPagesPerSegment(r.pages_per_segment))
     return refuse("invalid KV tier or segment size");
-  if (!r.text_bytes || r.head_k < kMinExl3K || r.head_k > kMaxExl3K || r.cache_bytes > kEngramCacheBudget)
+  if (!r.text_bytes || (r.head_k != 0 && (r.head_k < kMinExl3K || r.head_k > kMaxExl3K)) ||
+      r.cache_bytes > kEngramCacheBudget)
     return refuse("invalid weight or cache configuration");
   p.geometry = r.exact_mode ? ComputeHy4FlashPagedKvGeometry() : ComputeHy4FlashPagedKvGeometry(r.kv_tier, r.compact_index);
   const auto pages = [](int tokens) { return (tokens + kHy4FlashKvPageMask) >> kHy4FlashKvPageShift; };

@@ -46,6 +46,20 @@ inline int Hy4LinearSplits(const Hy4DeviceLinear& w, int rows, uint64_t partial_
 
 inline constexpr int kHy4WideGemv = 2 * kVerifyRows;
 inline bool Hy4CanPairDecode(const Hy4DeviceLinear& w, uint64_t inputs, uint64_t partials) {
+  if (w.fitq2_code_id) {
+    if (w.in_dim <= 0 || w.in_dim > kVocab || w.out_dim <= 0 || w.out_dim > kVocab ||
+        w.in_dim % 128 || w.out_dim % 16) return false;
+    const int n_blks = (w.out_dim + 127) / 128;
+    const int blocks = w.in_dim / 128;
+    const uint64_t one = uint64_t(kVerifyRows) * w.out_dim * sizeof(float);
+    const int target = std::min(16, (160 + n_blks - 1) / n_blks);
+    int splits = 1;
+    for (int s = std::min(target, int(std::min<uint64_t>(16, partials / one))); s > 1; --s) {
+      if (blocks % s == 0 && blocks / s >= 2) { splits = s; break; }
+    }
+    return inputs >= uint64_t(kHy4WideGemv) * w.in_dim * sizeof(uint16_t) &&
+           partials >= uint64_t(kHy4WideGemv) * w.out_dim * splits * sizeof(float);
+  }
   if ((w.exl3_k != 6 && w.exl3_k != 8) || w.front_s || w.in_dim <= 0 || w.in_dim > kVocab ||
       w.out_dim <= 0 || w.out_dim > kVocab || w.in_dim % 128 || w.out_dim % 128) return false;
   // Preserve the split count of each eight-row launch even in a tight arena.

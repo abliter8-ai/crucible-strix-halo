@@ -19,7 +19,8 @@ enum class Hy4KvTier : uint32_t { kBf16, kFp8Latent, kQ8Latent };
 // same ABI without HIP headers. out_dim is physical, logical_out excludes padding.
 struct Hy4DeviceLinear {
   int32_t in_dim = 0, out_dim = 0, logical_out = 0;
-  int32_t exl3_k = 0, front_s = 0;  // Zero K: one dense pointer. Zero S: engine order.
+  int32_t exl3_k = 0, front_s = 0;  // Zero K: dense or FITQ2. Zero S: engine order.
+  int32_t fitq2_code_id = 0;        // Non-zero: FITQ 2.0 code_id (rot_in=128, rot_out=1).
   const uint32_t* tiles = nullptr;
   const uint16_t *in_scale = nullptr, *out_scale = nullptr;
   const uint16_t *weight_f16 = nullptr, *weight_bf16 = nullptr;
@@ -36,7 +37,14 @@ inline Hy4DeviceLinear Hy4Exl3Shape(int in, int out, int k, int front_s = 0) {
   const int padded = ((out + 127) / 128) * 128;
   if (front_s && !FrontFitsShape(in / 16, padded / 16, front_s))
     throw std::invalid_argument("Hy4.1: invalid front splits");
-  return {in, padded, out, k, front_s};
+  return {in, padded, out, k, front_s, 0};
+}
+
+inline Hy4DeviceLinear Hy4Fitq2Shape(int in, int out, int logical_out, int code_id) {
+  if (in <= 0 || in > kVocab || in % 128 || out <= 0 || out > kVocab || out % 16 ||
+      logical_out <= 0 || logical_out > out || !code_id)
+    throw std::invalid_argument("Hy4.1: invalid FITQ 2.0 projection");
+  return {in, out, logical_out, 0, 0, code_id};
 }
 
 struct Hy4DeviceIhc {
@@ -59,12 +67,24 @@ inline int Hy4UniformExpertK(const std::array<Hy4DeviceMlp, kExperts>& bank,
   return k;
 }
 
+inline int Hy4UniformExpertFitq2(const std::array<Hy4DeviceMlp, kExperts>& bank,
+                                 Hy4DeviceLinear Hy4DeviceMlp::* projection) {
+  const int cid = (bank.front().*projection).fitq2_code_id;
+  if (!cid) return 0;
+  for (const auto& expert : bank) {
+    const auto& w = expert.*projection;
+    if (w.fitq2_code_id != cid || w.exl3_k != 0) return 0;
+  }
+  return cid;
+}
+
 struct Hy4DeviceMoe {
   Hy4DeviceLinear router, reduce, expand;
   const float* correction_bias = nullptr;
   Hy4DeviceMlp shared;
   const Hy4DeviceMlp* experts = nullptr;  // [kExperts], with independent K per projection
   std::array<int, 3> uniform_k{};  // gate, up, down. Zero retains per-expert dispatch.
+  std::array<int, 3> uniform_fitq2{};  // gate, up, down FITQ 2.0 code_id when uniform.
 };
 
 struct Hy4DeviceIndexer {

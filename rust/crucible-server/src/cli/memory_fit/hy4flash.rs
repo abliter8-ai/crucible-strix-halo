@@ -196,7 +196,7 @@ impl Arena {
         if !self.pps.is_power_of_two() || self.pps > 1024 {
             return Err("invalid KV segment size");
         }
-        if self.text == 0 || !(3..=8).contains(&self.head_k) || self.cache > CACHE {
+        if self.text == 0 || (self.head_k != 0 && !(3..=8).contains(&self.head_k)) || self.cache > CACHE {
             return Err("invalid weight or cache configuration");
         }
         let pages =

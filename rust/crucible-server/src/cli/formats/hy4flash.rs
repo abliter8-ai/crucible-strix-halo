@@ -65,11 +65,21 @@ pub(in crate::cli) fn hy4flash_config(dir: &Path) -> Result<Hy4FlashConfig, Stri
     let q = cfg
         .get("quantization_config")
         .and_then(Value::as_dict)
-        .filter(|q| {
-            q.get("quant_method").and_then(Value::as_str) == Some("exl3")
-                && q.get("codebook").and_then(Value::as_str) == Some("mul1")
-        })
-        .ok_or("Hy4.1-flash requires an EXL3 mul1 checkpoint")?;
+        .ok_or("Hy4.1-flash requires an EXL3 mul1 or FITQ 2.0 checkpoint")?;
+    let method = q.get("quant_method").and_then(Value::as_str);
+    if method == Some("fitq2") {
+        if !matches!(q.get("version"), Some(Value::Int(2)))
+            || q.get("tile_order").and_then(Value::as_str) != Some("input_major")
+            || !matches!(q.get("rot_in"), Some(Value::Int(128)))
+            || !matches!(q.get("rot_out"), Some(Value::Int(1)))
+        {
+            return Err("Hy4.1-flash FITQ 2.0 requires v2 input_major rot_in=128 rot_out=1".into());
+        }
+        return Ok(Hy4FlashConfig { max_positions: MAX_CTX as i64, head_k: 0, text: XYLOLABS });
+    }
+    if method != Some("exl3") || q.get("codebook").and_then(Value::as_str) != Some("mul1") {
+        return Err("Hy4.1-flash requires an EXL3 mul1 or FITQ 2.0 checkpoint".into());
+    }
     let head_k = match q.get("head_bits") {
         Some(Value::Int(k @ 3..=8)) => *k as u64,
         Some(Value::Float(k)) if (3.0..=8.0).contains(k) && k.fract() == 0.0 => *k as u64,
@@ -116,6 +126,8 @@ pub(in crate::cli) fn hy4flash_engram(dir: &Path, external: Option<&str>) -> Res
         if hf_hub::check_external_engram_manifest(dir, &HashSet::from(keys))? != 4 {
             return Err("Hy4.1-flash requires four distinct shards in external_engram.json".into());
         }
+    } else if dir.join("fitq_manifest.json").is_file() {
+        return Ok(());
     } else if !nonempty(&dir.join("ngram_embedding.safetensors")) {
         return Err("Hy4.1-flash requires ngram_embedding.safetensors, external_engram.json or --engram-dir DIR".into());
     }

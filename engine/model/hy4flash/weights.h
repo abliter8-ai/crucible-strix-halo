@@ -1,8 +1,12 @@
 #pragma once
 
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <optional>
+#include <unordered_map>
 
+#include "../../fitq2/fitq2_swar.h"
 #include "engram.h"
 
 namespace crucible::hy4flash {
@@ -186,11 +190,91 @@ inline int CheckPackTensor(const TensorSpec& spec, const st::TensorInfo& actual)
   return k;
 }
 
+inline int Fitq2WordsFromCode(int32_t code_id) {
+  const int idx = fitq2::code_index_from_id(code_id);
+  Require(idx >= 0, "FITQ 2.0 code_id");
+  return fitq2::kCodeTable[idx].words_u32;
+}
+
+inline std::unordered_map<std::string, int32_t> ParseFitq2Manifest(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  const auto length = file.tellg();
+  Require(length > 0 && length <= (64 << 20), "fitq_manifest.json size");
+  std::string data(static_cast<size_t>(length), char{});
+  file.seekg(0);
+  Require(bool(file.read(data.data(), length)), "fitq_manifest.json");
+  const config::Fields root(data);
+  root.Text("format", "FITQ");
+  root.Number("version", 2);
+  root.Text("tile_order", "input_major");
+  std::unordered_map<std::string, int32_t> codes;
+  auto sc = root.Reader("tensors");
+  sc.Expect('{');
+  while (!sc.Peek('}')) {
+    auto name = sc.Str();
+    sc.Expect(':');
+    sc.Expect('{');
+    int32_t code_id = 0;
+    while (!sc.Peek('}')) {
+      auto field = sc.Str();
+      sc.Expect(':');
+      if (field == "code_id") {
+        code_id = static_cast<int32_t>(sc.Int());
+      } else {
+        sc.Skip();
+      }
+      sc.Separator('}');
+    }
+    sc.Expect('}');
+    if (code_id != 0) codes.emplace(std::move(name), code_id);
+    sc.Separator('}');
+  }
+  sc.Expect('}');
+  return codes;
+}
+
 struct PackBytes {
   uint64_t text = 0, vision = 0, draft = 0;
 };
 
-inline PackBytes ValidateWeights(st::Checkpoint& ck, const Hy4FlashConfig& cfg, st::Checkpoint* external = nullptr) {
+inline PackBytes ValidateFitq2Weights(st::Checkpoint& ck, const Hy4FlashConfig& cfg,
+                                      const std::unordered_map<std::string, int32_t>& manifest,
+                                      st::Checkpoint* external = nullptr) {
+  Require(cfg.fitq2 && !manifest.empty(), "FITQ 2.0 manifest");
+  Require(ck.Has("model.embed_tokens.weight.data") && ck.Has("model.norm.weight.data") &&
+              ck.Has("lm_head.weight.streams") && ck.Has("lm_head.weight.s_row"),
+          "FITQ 2.0 backbone");
+  for (int k : {512, 1024, 1536, 3072, 8192, 9216, 13824, 16384}) {
+    const auto sign_tensor = "fitq2.signs.b128.k" + std::to_string(k) + ".bits";
+    if (k == 9216 && !ck.Has(sign_tensor)) continue;
+    Require(ck.Has(sign_tensor), sign_tensor);
+    const auto& info = ck.Info(sign_tensor);
+    Require(info.dtype == "U32" && info.shape == Shape{k / 32}, sign_tensor);
+  }
+  PackBytes bytes;
+  for (const auto& [name, _] : ck.IndexMap()) {
+    const auto& info = ck.Info(name);
+    const uint64_t sz = info.end - info.begin;
+    if (name.starts_with("model.dfly_layers.")) bytes.draft += sz;
+    else if (name.starts_with("vit.")) bytes.vision += sz;
+    else bytes.text += sz;
+  }
+  if (external) {
+    bytes.draft = 0;
+    for (const auto& [name, _] : external->IndexMap()) {
+      const auto& info = external->Info(name);
+      bytes.draft += info.end - info.begin;
+    }
+  }
+  return bytes;
+}
+
+inline PackBytes ValidateWeights(st::Checkpoint& ck, const Hy4FlashConfig& cfg, st::Checkpoint* external = nullptr,
+                                 const std::unordered_map<std::string, int32_t>* fitq2_manifest = nullptr) {
+  if (cfg.fitq2) {
+    Require(fitq2_manifest != nullptr, "FITQ 2.0 manifest");
+    return ValidateFitq2Weights(ck, cfg, *fitq2_manifest, external);
+  }
   Require(cfg.exl3, "EXL3 backbone");
   const st::NoMappedReads backbone_guard(ck);
   ck.Prefetch(ck.NamesEndingWith(".mul1"));

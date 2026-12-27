@@ -16,6 +16,7 @@ using Moduli = std::array<int64_t, kEngramHeads>;
 struct Hy4FlashConfig {
   std::array<Moduli, 4> primes{};
   bool exl3 = false;
+  bool fitq2 = false;
   double bits = 16;
   std::string out_scales;
 
@@ -242,17 +243,30 @@ inline Hy4FlashConfig ParseConfig(std::string_view json) {
   config::ReadModuli(text, cfg);
   if (root.Has("quantization_config")) {
     const config::Fields q(root.Get("quantization_config"));
-    q.Text("quant_method", "exl3");
-    q.Text("codebook", "mul1");
-    for (auto field : {"head_bits", "vision_bits"}) {
-      const double k = q.Reader(field).Real();
-      Require(k >= kMinExl3K && k <= kMaxExl3K && k == int(k), field);
+    const auto method = q.Reader("quant_method").Str();
+    if (method == "exl3") {
+      q.Text("codebook", "mul1");
+      for (auto field : {"head_bits", "vision_bits"}) {
+        const double k = q.Reader(field).Real();
+        Require(k >= kMinExl3K && k <= kMaxExl3K && k == int(k), field);
+      }
+      cfg.bits = q.Reader("bits").Real();
+      cfg.out_scales = q.Reader("out_scales").Str();
+      Require(cfg.bits >= kMinExl3K && cfg.bits <= kMaxExl3K, "EXL3 bits");
+      Require(cfg.out_scales == "auto", "out_scales");
+      cfg.exl3 = true;
+    } else if (method == "fitq2") {
+      q.Number("version", 2);
+      q.Text("tile_order", "input_major");
+      q.Number("rot_in", 128);
+      q.Number("rot_out", 1);
+      q.Text("engram_quant", "int4_group128");
+      q.Number("engram_group_size", 128);
+      cfg.bits = q.Has("avg_bpw") ? q.Reader("avg_bpw").Real() : q.Reader("target_bpw").Real();
+      cfg.fitq2 = true;
+    } else {
+      Require(false, "quant_method");
     }
-    cfg.bits = q.Reader("bits").Real();
-    cfg.out_scales = q.Reader("out_scales").Str();
-    Require(cfg.bits >= kMinExl3K && cfg.bits <= kMaxExl3K, "EXL3 bits");
-    Require(cfg.out_scales == "auto", "out_scales");
-    cfg.exl3 = true;
   }
   return cfg;
 }

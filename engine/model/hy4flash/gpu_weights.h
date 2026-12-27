@@ -14,6 +14,8 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -30,7 +32,7 @@ namespace weight_detail {
 inline Hy4FlashConfig PackConfig(const std::filesystem::path& root) {
   const auto json = ReadConfig((root / "config.json").string());
   auto cfg = ParseConfig(json);
-  Require(cfg.exl3, "EXL3 backbone");
+  Require(cfg.exl3 || cfg.fitq2, "EXL3 or FITQ 2.0 backbone");
   const config::Fields model(json);
   model.Number("image_start_token_id", 120118);
   model.Number("image_end_token_id", 120119);
@@ -81,21 +83,97 @@ inline std::unique_ptr<st::Checkpoint> OpenBackbone(const std::filesystem::path&
 // The same binding walk sizes the allocations and fills them. Use one block per
 // text layer, plus the embedding/head, vision and draft blocks, not one per tensor.
 struct Layout {
+  static constexpr bool kMeasure = true;
   std::vector<size_t> capacities;
   void Begin() { capacities.push_back(0); }
   const void* Put(size_t bytes, auto&&...) {
     capacities.back() += Hy4Align256(bytes);
     return nullptr;
   }
+  const void* PutFitq2(size_t bytes, auto&&...) {
+    capacities.back() += Hy4Align256(bytes);
+    return nullptr;
+  }
+  std::pair<const void*, const void*> PutFitq2Split(size_t half_bytes, auto&&...) {
+    capacities.back() += 2 * Hy4Align256(half_bytes);
+    return {nullptr, nullptr};
+  }
 };
+
+struct Fitq2BindContext {
+  bool enabled = false;
+  const std::unordered_map<std::string, int32_t>* manifest = nullptr;
+  std::unordered_map<int, const uint16_t*> signs_gpu;
+  std::array<float, kKvLora> signs_k512{};
+};
+
+inline std::vector<uint16_t> DequantUnrotateKvb(const uint8_t* raw_streams, const uint16_t* s_row,
+                                                int out_dim, int32_t code_id,
+                                                const std::array<float, kKvLora>& signs_k512) {
+  const int idx = fitq2::code_index_from_id(code_id);
+  Require(idx >= 0, "FITQ2 kv_b code_id");
+  const auto& meta = fitq2::kCodeTable[idx];
+  const int words_u32 = meta.words_u32;
+  const float centre = 0.5f * float(meta.centre_x2);
+  const float unit = fitq2::bits_to_f32(meta.unit_bits);
+  const int n_tiles = out_dim / 16;
+  constexpr int k_tiles = kKvLora / 16;
+  const auto* streams = reinterpret_cast<const uint32_t*>(raw_streams);
+  std::vector<uint16_t> out(size_t(out_dim) * kKvLora);
+
+  auto worker = [&](int tn_begin, int tn_end) {
+    float block[16][kKvLora];
+    uint8_t q[256];
+    for (int tn = tn_begin; tn < tn_end; ++tn) {
+      float row_scales[16];
+      for (int f = 0; f < 16; ++f)
+        row_scales[f] = unit * exl3_host::HalfBitsToF32(s_row[16 * tn + f]);
+      for (int tk = 0; tk < k_tiles; ++tk) {
+        const uint32_t* tp = streams + (size_t(tk) * n_tiles + tn) * words_u32;
+        fitq2::decode_tile_u8(code_id, tp, q);
+        for (int f = 0; f < 16; ++f) {
+          const float sc = row_scales[f];
+          for (int c = 0; c < 16; ++c)
+            block[f][16 * tk + c] = (float(q[16 * f + c]) - centre) * sc;
+        }
+      }
+      for (int f = 0; f < 16; ++f) {
+        uint16_t* dst = out.data() + size_t(16 * tn + f) * kKvLora;
+        for (int b = 0; b < kKvLora / 128; ++b) {
+          float* seg = &block[f][128 * b];
+          fitq2::hadamard128_f32(seg);
+          for (int i = 0; i < 128; ++i)
+            dst[128 * b + i] = exl3_host::F32ToHalfBits(seg[i] * signs_k512[128 * b + i]);
+        }
+      }
+    }
+  };
+
+  const int n_threads = std::min(8, std::max(1, n_tiles / 64));
+  if (n_threads <= 1) {
+    worker(0, n_tiles);
+  } else {
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+      const int b = (n_tiles * t) / n_threads;
+      const int e = (n_tiles * (t + 1)) / n_threads;
+      threads.emplace_back(worker, b, e);
+    }
+    for (auto& th : threads) th.join();
+  }
+  return out;
+}
 
 template <class Sink>
 class Binder {
  public:
-  Binder(st::Checkpoint& ck, Sink& sink) : ck_(ck), sink_(sink) {}
+  Binder(st::Checkpoint& ck, Sink& sink, Fitq2BindContext* fitq2 = nullptr)
+      : ck_(ck), sink_(sink), fitq2_(fitq2) {}
 
   void Target(Hy4DeviceWeights& w) {
     sink_.Begin();
+    if (IsFitq2()) UploadFitq2Signs();
     w.embedding_bf16 = Half("model.embed_tokens.weight");
     w.norm_bf16 = Half("model.norm.weight");
     w.hc_head = Ihc("model.hc_head.hc_head_");
@@ -152,6 +230,29 @@ class Binder {
 
   void Vision(Hy4DeviceVisionWeights& w) {
     sink_.Begin();
+    if (IsFitq2()) {
+      w.patch = {DenseAsF16("vit.embeddings.patch_embedding.weight"), HalfF16("vit.embeddings.patch_embedding.bias")};
+      w.position_bf16 = Half("vit.embeddings.position_embedding.weight");
+      for (int i = 0; i < kVitLayers; ++i) {
+        auto& layer = w.layers[i];
+        const auto p = "vit.layers." + std::to_string(i) + ".";
+        layer.input_norm_f16 = HalfF16(p + "input_layernorm.weight");
+        layer.input_bias_f16 = HalfF16(p + "input_layernorm.bias");
+        layer.mlp_norm_f16 = HalfF16(p + "post_attention_layernorm.weight");
+        layer.mlp_bias_f16 = HalfF16(p + "post_attention_layernorm.bias");
+        layer.q = {Linear(p + "self_attn.q_proj"), HalfF16(p + "self_attn.q_proj.bias")};
+        layer.k = {Linear(p + "self_attn.k_proj"), HalfF16(p + "self_attn.k_proj.bias")};
+        layer.v = {Linear(p + "self_attn.v_proj"), HalfF16(p + "self_attn.v_proj.bias")};
+        layer.o = {Linear(p + "self_attn.o_proj"), HalfF16(p + "self_attn.o_proj.bias")};
+        layer.up = {VitUpPadded(p + "mlp.dense_h_to_4h.weight"), HalfF16Padded(p + "mlp.dense_h_to_4h.bias", kVitInterPad)};
+        layer.down = {VitDownPadded(p + "mlp.dense_4h_to_h.weight"), HalfF16(p + "mlp.dense_4h_to_h.bias")};
+      }
+      w.merge_norm_bf16 = Half("vit.perceive.norm.weight");
+      w.merge_2x2 = {DenseAsF16("vit.perceive.proj.0.weight"), HalfF16("vit.perceive.proj.0.bias")};
+      w.merge_1x1 = {DenseAsF16("vit.perceive.proj.2.weight"), HalfF16("vit.perceive.proj.2.bias")};
+      w.newline_f16 = HalfF16("vit.perceive.image_newline");
+      return;
+    }
     w.patch = Affine("vit.embeddings.patch_embedding");
     // Keep the class slot. The position sampler uses indices 1..16384.
     w.position_bf16 = Half("vit.embeddings.position_embedding.weight");
@@ -178,23 +279,182 @@ class Binder {
  private:
   st::Checkpoint& ck_;
   Sink& sink_;
+  Fitq2BindContext* fitq2_ = nullptr;
 
-  const void* Tensor(const std::string& name, const Hy4DeviceLinear* packed = nullptr) {
+  bool IsFitq2() const { return fitq2_ && fitq2_->enabled; }
+  std::string ExactKey(const std::string& name) const {
+    if (IsFitq2() && !ck_.Has(name) && ck_.Has(name + ".data")) return name + ".data";
+    return name;
+  }
+
+  void UploadFitq2Signs() {
+    for (int k : {512, 1024, 1536, 3072, 8192, 9216, 13824, 16384}) {
+      const auto sign_tensor = "fitq2.signs.b128.k" + std::to_string(k) + ".bits";
+      if (!ck_.Has(sign_tensor)) continue;
+      if constexpr (Sink::kMeasure) {
+        fitq2_->signs_gpu[k] = static_cast<const uint16_t*>(sink_.Put(size_t(k) * sizeof(uint16_t)));
+      } else {
+        std::vector<uint32_t> bits(static_cast<size_t>(k / 32));
+        ck_.ReadBytes(sign_tensor, bits.data(), bits.size() * sizeof(uint32_t));
+        std::vector<uint16_t> f16(static_cast<size_t>(k));
+        for (int i = 0; i < k; ++i) {
+          const bool neg = ((bits[i >> 5] >> (i & 31)) & 1u) != 0u;
+          f16[i] = neg ? uint16_t(0xBC00u) : uint16_t(0x3C00u);
+          if (k == kKvLora) fitq2_->signs_k512[i] = neg ? -1.f : 1.f;
+        }
+        fitq2_->signs_gpu[k] = static_cast<const uint16_t*>(sink_.Put(f16.size() * sizeof(uint16_t), f16.data()));
+      }
+    }
+  }
+
+  const uint16_t* SignGpu(int k) const {
+    Require(fitq2_ && fitq2_->signs_gpu.contains(k), "FITQ2 sign table k=" + std::to_string(k));
+    return fitq2_->signs_gpu.at(k);
+  }
+
+  int32_t Fitq2Code(const std::string& weight_name) const {
+    Require(fitq2_ && fitq2_->manifest && fitq2_->manifest->contains(weight_name), "FITQ2 manifest " + weight_name);
+    return fitq2_->manifest->at(weight_name);
+  }
+
+  const void* TensorRaw(const std::string& name, const Hy4DeviceLinear* packed = nullptr) {
     const auto& t = ck_.Info(name);
     return sink_.Put(t.end - t.begin, ck_, name, packed);
   }
+  const void* Tensor(const std::string& name, const Hy4DeviceLinear* packed = nullptr) {
+    return TensorRaw(ExactKey(name), packed);
+  }
   const uint16_t* Half(const std::string& name) { return static_cast<const uint16_t*>(Tensor(name)); }
+  const uint16_t* HalfRaw(const std::string& name) { return static_cast<const uint16_t*>(TensorRaw(name)); }
   const float* Float(const std::string& name) { return static_cast<const float*>(Tensor(name)); }
 
+  const uint16_t* HalfF16(const std::string& name) {
+    const auto key = ExactKey(name);
+    const auto& t = ck_.Info(key);
+    if (t.dtype == "F16") return static_cast<const uint16_t*>(TensorRaw(key));
+    Require(t.dtype == "BF16", key);
+    const size_t count = (t.end - t.begin) / sizeof(uint16_t);
+    if constexpr (Sink::kMeasure) return static_cast<const uint16_t*>(sink_.Put(count * sizeof(uint16_t)));
+    std::vector<uint16_t> buf(count);
+    ck_.ReadBytes(key, buf.data(), buf.size() * sizeof(uint16_t));
+    for (auto& v : buf) v = exl3_host::F32ToHalfBits(exl3_host::Bf16BitsToF32(v));
+    return static_cast<const uint16_t*>(sink_.Put(buf.size() * sizeof(uint16_t), buf.data()));
+  }
+
+  const uint16_t* HalfF16Padded(const std::string& name, int padded) {
+    const auto key = ExactKey(name);
+    const auto& t = ck_.Info(key);
+    Require(t.dtype == "BF16" || t.dtype == "F16", key);
+    const size_t count = (t.end - t.begin) / sizeof(uint16_t);
+    Require(int(count) <= padded, key);
+    if constexpr (Sink::kMeasure) return static_cast<const uint16_t*>(sink_.Put(size_t(padded) * sizeof(uint16_t)));
+    std::vector<uint16_t> buf(static_cast<size_t>(padded), 0);
+    ck_.ReadBytes(key, buf.data(), count * sizeof(uint16_t));
+    if (t.dtype == "BF16") {
+      for (size_t i = 0; i < count; ++i) buf[i] = exl3_host::F32ToHalfBits(exl3_host::Bf16BitsToF32(buf[i]));
+    }
+    return static_cast<const uint16_t*>(sink_.Put(buf.size() * sizeof(uint16_t), buf.data()));
+  }
+
+  Hy4DeviceLinear DenseAsF16(const std::string& weight_name) {
+    const auto key = ExactKey(weight_name);
+    const auto& t = ck_.Info(key);
+    const int out = int(t.shape[0]);
+    const int in = int((t.end - t.begin) / st::DtypeBytes(t.dtype) / out);
+    Hy4DeviceLinear l{in, out, out};
+    l.weight_f16 = HalfF16(weight_name);
+    return l;
+  }
+
+  Hy4DeviceLinear VitUpPadded(const std::string& weight_name) {
+    const auto key = ExactKey(weight_name);
+    const auto& t = ck_.Info(key);
+    Require(t.dtype == "BF16" && t.shape == Shape{kVitInter, kVitDim}, key);
+    Hy4DeviceLinear l{kVitDim, kVitInterPad, kVitInter};
+    const size_t bytes = size_t(kVitInterPad) * kVitDim * sizeof(uint16_t);
+    if constexpr (Sink::kMeasure) {
+      l.weight_bf16 = static_cast<const uint16_t*>(sink_.Put(bytes));
+      return l;
+    }
+    std::vector<uint16_t> buf(size_t(kVitInterPad) * kVitDim, 0);
+    ck_.ReadBytes(key, buf.data(), size_t(kVitInter) * kVitDim * sizeof(uint16_t));
+    l.weight_bf16 = static_cast<const uint16_t*>(sink_.Put(bytes, buf.data()));
+    return l;
+  }
+
+  Hy4DeviceLinear VitDownPadded(const std::string& weight_name) {
+    const auto key = ExactKey(weight_name);
+    const auto& t = ck_.Info(key);
+    Require(t.dtype == "BF16" && t.shape == Shape{kVitDim, kVitInter}, key);
+    Hy4DeviceLinear l{kVitInterPad, kVitDim, kVitDim};
+    const size_t bytes = size_t(kVitDim) * kVitInterPad * sizeof(uint16_t);
+    if constexpr (Sink::kMeasure) {
+      l.weight_bf16 = static_cast<const uint16_t*>(sink_.Put(bytes));
+      return l;
+    }
+    std::vector<uint16_t> raw(size_t(kVitDim) * kVitInter);
+    ck_.ReadBytes(key, raw.data(), raw.size() * sizeof(uint16_t));
+    std::vector<uint16_t> buf(size_t(kVitDim) * kVitInterPad, 0);
+    for (int r = 0; r < kVitDim; ++r)
+      std::memcpy(buf.data() + size_t(r) * kVitInterPad, raw.data() + size_t(r) * kVitInter,
+                  size_t(kVitInter) * sizeof(uint16_t));
+    l.weight_bf16 = static_cast<const uint16_t*>(sink_.Put(bytes, buf.data()));
+    return l;
+  }
+
+  const uint16_t* StackHalf(const std::vector<std::string>& names, bool to_f16) {
+    size_t total = 0;
+    for (const auto& n : names) {
+      const auto& t = ck_.Info(ExactKey(n));
+      Require(t.dtype == "BF16" || t.dtype == "F16", n);
+      total += (t.end - t.begin) / sizeof(uint16_t);
+    }
+    if constexpr (Sink::kMeasure) return static_cast<const uint16_t*>(sink_.Put(total * sizeof(uint16_t)));
+    std::vector<uint16_t> buf(total);
+    size_t pos = 0;
+    for (const auto& n : names) {
+      const auto key = ExactKey(n);
+      const auto& t = ck_.Info(key);
+      const size_t cnt = (t.end - t.begin) / sizeof(uint16_t);
+      ck_.ReadBytes(key, buf.data() + pos, cnt * sizeof(uint16_t));
+      if (to_f16 && t.dtype == "BF16") {
+        for (size_t i = 0; i < cnt; ++i) buf[pos + i] = exl3_host::F32ToHalfBits(exl3_host::Bf16BitsToF32(buf[pos + i]));
+      }
+      pos += cnt;
+    }
+    return static_cast<const uint16_t*>(sink_.Put(buf.size() * sizeof(uint16_t), buf.data()));
+  }
+
   Hy4DeviceVector Vector(const std::string& name) {
-    const auto& type = ck_.Info(name).dtype;
-    if (type == "F32") return {.f32 = Float(name)};
-    if (type == "F16") return {.f16 = Half(name)};
-    Require(type == "BF16", name);
-    return {.bf16 = Half(name)};
+    const auto key = ExactKey(name);
+    const auto& type = ck_.Info(key).dtype;
+    if (type == "F32") return {.f32 = static_cast<const float*>(TensorRaw(key))};
+    if (type == "F16") return {.f16 = static_cast<const uint16_t*>(TensorRaw(key))};
+    Require(type == "BF16", key);
+    return {.bf16 = static_cast<const uint16_t*>(TensorRaw(key))};
   }
 
   Hy4DeviceLinear Linear(const std::string& p, int logical_out = 0) {
+    const auto streams = p + ".weight.streams";
+    if (IsFitq2() && ck_.Has(streams)) {
+      const auto srow_key = p + ".weight.s_row";
+      const int32_t code_id = Fitq2Code(p + ".weight");
+      const int words_u32 = Fitq2WordsFromCode(code_id);
+      const auto& srow_info = ck_.Info(srow_key);
+      Require(srow_info.dtype == "F16" && srow_info.shape.size() == 1, srow_key);
+      const int out = int(srow_info.shape[0]);
+      Require(out > 0 && out % 16 == 0, srow_key);
+      const auto& st_info = ck_.Info(streams);
+      const uint64_t bytes = st_info.end - st_info.begin;
+      const uint64_t denom = uint64_t(out / 16) * uint64_t(words_u32) * sizeof(uint32_t);
+      Require(st_info.dtype == "U8" && bytes > 0 && bytes % denom == 0, streams);
+      const int in = int(bytes / denom) * 16;
+      auto l = Hy4Fitq2Shape(in, out, logical_out ? logical_out : out, code_id);
+      l.tiles = static_cast<const uint32_t*>(sink_.PutFitq2(bytes, ck_, streams, l));
+      l.in_scale = SignGpu(in);
+      l.out_scale = HalfRaw(srow_key);
+      return l;
+    }
     const auto tile = p + ".trellis";
     if (ck_.Has(tile)) {
       const auto& s = ck_.Info(tile).shape;
@@ -203,24 +463,75 @@ class Binder {
       // Hy4Exl3Shape forces front_s=1 only for lm_head. Experts use engine order.
       auto l = Hy4Exl3Shape(int(s[0]) * 16, logical_out ? logical_out : physical, k);
       Require(l.out_dim == physical, tile);
-      l.tiles = static_cast<const uint32_t*>(Tensor(tile, &l));
-      l.in_scale = Half(p + ".suh");
-      l.out_scale = Half(p + ".svh");
+      l.tiles = static_cast<const uint32_t*>(TensorRaw(tile, &l));
+      l.in_scale = HalfRaw(p + ".suh");
+      l.out_scale = HalfRaw(p + ".svh");
       return l;
     }
     // Preserve the native type, including official BF16 draft weights. Flatten
     // the input axes of OIHW convolutions without transposing the payload.
-    const auto weight = p + ".weight";
+    const auto weight = ExactKey(p + ".weight");
     const auto& t = ck_.Info(weight);
     const int out = int(t.shape[0]);
     Require(!logical_out || out == logical_out, weight);
     const int in = int((t.end - t.begin) / st::DtypeBytes(t.dtype) / out);
-    const auto values = Vector(weight);
+    const auto values = Vector(p + ".weight");
     Hy4DeviceLinear l{in, out, out};
     l.weight_f16 = values.f16;
     l.weight_bf16 = values.bf16;
     l.weight_f32 = values.f32;
     return l;
+  }
+
+  Hy4DeviceLinear LinearKvb(const std::string& p) {
+    const auto streams = p + ".weight.streams";
+    if (!IsFitq2() || !ck_.Has(streams)) return Linear(p);
+    const auto srow_key = p + ".weight.s_row";
+    const int32_t code_id = Fitq2Code(p + ".weight");
+    const int words_u32 = Fitq2WordsFromCode(code_id);
+    const auto& srow_info = ck_.Info(srow_key);
+    Require(srow_info.dtype == "F16" && srow_info.shape.size() == 1, srow_key);
+    const int out = int(srow_info.shape[0]);
+    const auto& st_info = ck_.Info(streams);
+    const uint64_t st_bytes = st_info.end - st_info.begin;
+    Require(st_bytes == uint64_t(kKvLora / 16) * uint64_t(out / 16) * uint64_t(words_u32) * sizeof(uint32_t), streams);
+    Hy4DeviceLinear l{kKvLora, out, out};
+    const size_t dense_bytes = size_t(out) * kKvLora * sizeof(uint16_t);
+    if constexpr (Sink::kMeasure) {
+      l.weight_f16 = static_cast<const uint16_t*>(sink_.Put(dense_bytes));
+      return l;
+    }
+    std::vector<uint8_t> raw_streams(st_bytes);
+    ck_.ReadBytes(streams, raw_streams.data(), st_bytes);
+    std::vector<uint16_t> s_row(static_cast<size_t>(out));
+    ck_.ReadBytes(srow_key, s_row.data(), s_row.size() * sizeof(uint16_t));
+    auto dense = DequantUnrotateKvb(raw_streams.data(), s_row.data(), out, code_id, fitq2_->signs_k512);
+    l.weight_f16 = static_cast<const uint16_t*>(sink_.Put(dense_bytes, dense.data()));
+    return l;
+  }
+
+  Hy4DeviceMlp ExpertMlp(const std::string& p) {
+    const auto gu_streams = p + "gate_up_proj.weight.streams";
+    if (!IsFitq2() || !ck_.Has(gu_streams)) return Mlp(p);
+    const auto gu_srow = p + "gate_up_proj.weight.s_row";
+    const int32_t code_id = Fitq2Code(p + "gate_up_proj.weight");
+    const int words_u32 = Fitq2WordsFromCode(code_id);
+    const auto& srow_info = ck_.Info(gu_srow);
+    Require(srow_info.dtype == "F16" && srow_info.shape == Shape{2 * kMoeInter}, gu_srow);
+    const uint64_t half_bytes = uint64_t(kLatentMoe / 16) * uint64_t(kMoeInter / 16) * uint64_t(words_u32) * sizeof(uint32_t);
+    const auto& st_info = ck_.Info(gu_streams);
+    Require(st_info.dtype == "U8" && (st_info.end - st_info.begin) == 2 * half_bytes, gu_streams);
+    auto gate = Hy4Fitq2Shape(kLatentMoe, kMoeInter, kMoeInter, code_id);
+    auto up = Hy4Fitq2Shape(kLatentMoe, kMoeInter, kMoeInter, code_id);
+    const auto [g_ptr, u_ptr] = sink_.PutFitq2Split(half_bytes, ck_, gu_streams, gate);
+    gate.tiles = static_cast<const uint32_t*>(g_ptr);
+    up.tiles = static_cast<const uint32_t*>(u_ptr);
+    gate.in_scale = SignGpu(kLatentMoe);
+    up.in_scale = SignGpu(kLatentMoe);
+    const auto* srow_gpu = HalfRaw(gu_srow);
+    gate.out_scale = srow_gpu;
+    up.out_scale = srow_gpu ? (srow_gpu + kMoeInter) : nullptr;
+    return {gate, up, Linear(p + "down_proj")};
   }
 
   Hy4DeviceAffine Affine(const std::string& p, int logical_out = 0) {
@@ -240,9 +551,12 @@ class Binder {
     m.expand = Linear(p + "routed_expert_up_proj");
     m.shared = Mlp(p + "shared_experts.");
     std::array<Hy4DeviceMlp, kExperts> experts;
-    for (int i = 0; i < kExperts; ++i) experts[i] = Mlp(p + "experts." + std::to_string(i) + ".");
+    for (int i = 0; i < kExperts; ++i) experts[i] = ExpertMlp(p + "experts." + std::to_string(i) + ".");
     m.uniform_k = {Hy4UniformExpertK(experts, &Hy4DeviceMlp::gate), Hy4UniformExpertK(experts, &Hy4DeviceMlp::up),
                    Hy4UniformExpertK(experts, &Hy4DeviceMlp::down)};
+    m.uniform_fitq2 = {Hy4UniformExpertFitq2(experts, &Hy4DeviceMlp::gate),
+                       Hy4UniformExpertFitq2(experts, &Hy4DeviceMlp::up),
+                       Hy4UniformExpertFitq2(experts, &Hy4DeviceMlp::down)};
     m.experts = static_cast<const Hy4DeviceMlp*>(sink_.Put(sizeof(experts), experts.data()));
     return m;
   }
@@ -256,7 +570,7 @@ class Binder {
     a.qb = Linear(p + "q_b_proj");
     a.kva = Linear(p + "kv_a_proj_with_mqa", kKvLora + kRope);
     a.kv_norm_bf16 = Half(p + "kv_a_layernorm.weight");
-    a.kvb = Linear(p + "kv_b_proj");
+    a.kvb = LinearKvb(p + "kv_b_proj");
     a.gate = Linear(p + "linear_gate");
     a.output = Linear(p + "o_proj");
     a.sinks = Vector(p + "learnable_sink_param");
@@ -276,6 +590,30 @@ class Binder {
   }
   Hy4DeviceEngram Engram(const std::string& p) {
     Hy4DeviceEngram e;
+    if (IsFitq2()) {
+      std::vector<std::string> key_w, key_b, head_n, nk, nq, br;
+      for (int h = 0; h < kHcMult; ++h) {
+        const auto s = std::to_string(h);
+        key_w.push_back(p + "key_projs." + s + ".weight");
+        key_b.push_back(p + "key_projs." + s + ".bias");
+        nk.push_back(p + "norm_key." + s + ".weight");
+        nq.push_back(p + "norm_query." + s + ".weight");
+        br.push_back(p + "unified_per_hc_scales." + s);
+      }
+      for (int h = 0; h < kEngramHeads; ++h)
+        head_n.push_back(p + "lookup_per_head_norms." + std::to_string(h) + ".weight");
+      e.key = Hy4DeviceLinear{kEngramDim, kHcMult * kHidden, kHcMult * kHidden};
+      e.key.weight_bf16 = StackHalf(key_w, false);
+      e.value = Linear(p + "value_proj");
+      e.head_norm_f16 = StackHalf(head_n, true);
+      e.key_bias_f16 = StackHalf(key_b, true);
+      e.value_bias_f16 = HalfF16(p + "value_proj.bias");
+      e.norm_key_f16 = StackHalf(nk, true);
+      e.norm_query_f16 = StackHalf(nq, true);
+      e.branch_scales_f16 = StackHalf(br, true);
+      e.gamma_bf16 = Half(p + "unified_pre_gamma");
+      return e;
+    }
     e.key = Linear(p + "key_proj");
     e.value = Linear(p + "value_proj");
     e.head_norm_f16 = Half(p + "head_norm.weight");
@@ -303,6 +641,7 @@ static_assert(kStageBytes >= 128 * kVocab * kMaxExl3K / 8);
 template <class Device>
 class Upload {
  public:
+  static constexpr bool kMeasure = false;
   Upload(Device& gpu, const Layout& layout) : gpu_(gpu), layout_(layout) {}
 
   void Begin() {
@@ -316,7 +655,11 @@ class Upload {
   }
   const void* Put(size_t bytes, const void* data) {
     auto* dst = Reserve(bytes);
-    std::memcpy(Stage(dst, bytes), data, bytes);
+    const auto* src = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; i += kStageBytes) {
+      const auto chunk = std::min(bytes - i, kStageBytes);
+      std::memcpy(Stage(dst + i, chunk), src + i, chunk);
+    }
     return dst;
   }
   const void* Put(size_t bytes, st::Checkpoint& ck, const std::string& name, const Hy4DeviceLinear* packed) {
@@ -330,6 +673,63 @@ class Upload {
       }
     }
     return dst;
+  }
+  // Transpose FITQ 2.0 streams from disk input_major [K/16, N/16, words_u32]
+  // to device output_major [N/16, K/16, words_u32] using the existing 16 MiB staging buffer.
+  const void* PutFitq2(size_t bytes, st::Checkpoint& ck, const std::string& name, const Hy4DeviceLinear& l) {
+    auto* dst = Reserve(bytes);
+    const int k_tiles = l.in_dim / 16;
+    const int n_tiles = l.out_dim / 16;
+    const size_t tile_bytes = size_t(Fitq2WordsFromCode(l.fitq2_code_id)) * sizeof(uint32_t);
+    const size_t k_slab_bytes = size_t(n_tiles) * tile_bytes;
+    const int step = std::min(k_tiles, int(kStageBytes / k_slab_bytes));
+    Require(step > 0, name);
+    for (int tk0 = 0; tk0 < k_tiles; tk0 += step) {
+      const int rows_k = std::min(step, k_tiles - tk0);
+      const size_t src_off = size_t(tk0) * k_slab_bytes;
+      const size_t chunk_bytes = size_t(rows_k) * k_slab_bytes;
+      ck.ReadRange(name, src_off, raw_.get(), chunk_bytes);
+      const bool scatter = rows_k < k_tiles;
+      if (scatter) Flush();
+      uint8_t* host = scatter ? gpu_.Stage() : Stage(dst, bytes);
+      for (int tk = 0; tk < rows_k; ++tk) {
+        const uint8_t* src_k = raw_.get() + size_t(tk) * k_slab_bytes;
+        for (int tn = 0; tn < n_tiles; ++tn) {
+          std::memcpy(host + (size_t(tn) * rows_k + tk) * tile_bytes, src_k + size_t(tn) * tile_bytes, tile_bytes);
+        }
+      }
+      if (scatter) {
+        gpu_.CopyColumns(dst + size_t(tk0) * tile_bytes, size_t(k_tiles) * tile_bytes,
+                         size_t(rows_k) * tile_bytes, n_tiles);
+      }
+    }
+    return dst;
+  }
+  // Read fused gate_up_proj.weight.streams [K/16, 2*N/16, words_u32] once and emit
+  // output_major gate [N/16, K/16, words_u32] and up [N/16, K/16, words_u32].
+  std::pair<const void*, const void*> PutFitq2Split(size_t half_bytes, st::Checkpoint& ck, const std::string& name,
+                                                    const Hy4DeviceLinear& half_shape) {
+    Require(2 * half_bytes <= kStageBytes, name);
+    auto* gate_dst = Reserve(half_bytes);
+    auto* up_dst = Reserve(half_bytes);
+    ck.ReadRange(name, 0, raw_.get(), 2 * half_bytes);
+    const int k_tiles = half_shape.in_dim / 16;
+    const int n_tiles = half_shape.out_dim / 16;
+    const size_t tile_bytes = size_t(Fitq2WordsFromCode(half_shape.fitq2_code_id)) * sizeof(uint32_t);
+    const size_t full_slab = size_t(2 * n_tiles) * tile_bytes;
+    uint8_t* g_host = Stage(gate_dst, half_bytes);
+    for (int tk = 0; tk < k_tiles; ++tk) {
+      const uint8_t* src_k = raw_.get() + size_t(tk) * full_slab;
+      for (int tn = 0; tn < n_tiles; ++tn)
+        std::memcpy(g_host + (size_t(tn) * k_tiles + tk) * tile_bytes, src_k + size_t(tn) * tile_bytes, tile_bytes);
+    }
+    uint8_t* u_host = Stage(up_dst, half_bytes);
+    for (int tk = 0; tk < k_tiles; ++tk) {
+      const uint8_t* src_k = raw_.get() + size_t(tk) * full_slab + size_t(n_tiles) * tile_bytes;
+      for (int tn = 0; tn < n_tiles; ++tn)
+        std::memcpy(u_host + (size_t(tn) * k_tiles + tk) * tile_bytes, src_k + size_t(tn) * tile_bytes, tile_bytes);
+    }
+    return {gate_dst, up_dst};
   }
 
  private:
@@ -425,7 +825,9 @@ class Hy4GpuWeights {
                          bool enable_draft = true, bool enable_vision = true)
       : config(weight_detail::PackConfig(root)),
         ck_(weight_detail::OpenBackbone(root, !enable_draft || !mtp.empty())) {
-    if (enable_draft && mtp.empty() && !ck_->Has("model.dfly_layers.final_norm.weight")) {
+    if (config.fitq2) fitq2_manifest_ = ParseFitq2Manifest(root / "fitq_manifest.json");
+    if (enable_draft && mtp.empty() && !ck_->Has("model.dfly_layers.final_norm.weight") &&
+        !ck_->Has("model.dfly_layers.final_norm.weight.data")) {
       std::error_code error;
       if (std::filesystem::exists(root / "mtp.safetensors", error)) mtp = root / "mtp.safetensors";
       Require(!error, "mtp.safetensors status");
@@ -434,7 +836,8 @@ class Hy4GpuWeights {
       external_.emplace(mtp.has_parent_path() ? mtp.parent_path().string() : ".", st::Checkpoint::Unindexed{});
       external_->AddFile(mtp.filename().string());
     }
-    const auto payload = ValidateWeights(*ck_, config, external_ ? &*external_ : nullptr);
+    const auto payload =
+        ValidateWeights(*ck_, config, external_ ? &*external_ : nullptr, config.fitq2 ? &fitq2_manifest_ : nullptr);
     text_bytes = payload.text;
     vision_bytes = enable_vision ? payload.vision : 0;
     draft_bytes = enable_draft ? payload.draft : 0;
@@ -452,14 +855,16 @@ class Hy4GpuWeights {
  private:
   std::unique_ptr<st::Checkpoint> ck_;
   std::optional<st::Checkpoint> external_;
+  std::unordered_map<std::string, int32_t> fitq2_manifest_;
   weight_detail::Layout layout_;
   std::vector<weight_detail::Block> blocks_;
 
   void Bind(auto& sink, Hy4DeviceWeights& t, Hy4DeviceVisionWeights& v, Hy4DeviceDflyWeights& d) {
-    weight_detail::Binder backbone(*ck_, sink);
+    weight_detail::Fitq2BindContext fctx{config.fitq2, config.fitq2 ? &fitq2_manifest_ : nullptr};
+    weight_detail::Binder backbone(*ck_, sink, &fctx);
     backbone.Target(t);
     if (vision_bytes) backbone.Vision(v);
-    if (draft_bytes) weight_detail::Binder(external_ ? *external_ : *ck_, sink).Draft(d);
+    if (draft_bytes) weight_detail::Binder(external_ ? *external_ : *ck_, sink, &fctx).Draft(d);
   }
 };
 
